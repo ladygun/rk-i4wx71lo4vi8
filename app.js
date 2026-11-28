@@ -1,10 +1,11 @@
 'use strict';
 /* Recipe Keeper
-   Recipe fields: id, title, text, images[photo ids], categories[], yield, prepTime, cookTime, totalTime,
+   Recipe fields: id, title, text, images[photo ids or https image addresses], categories[], yield, prepTime, cookTime, totalTime,
    ingredients, instructions, notes, nutrition, link, favorite, rating (0-5), lastCooked (YYYY-MM-DD),
    addedAt, updatedAt (ms timestamps). Photos live in their own store as JPEG Blobs, loaded only when shown.
+   Web images are never downloaded or stored: only their https address is kept, and they load from the web when shown.
    Export file format: { format: "recipe-keeper", version: 1, exportedAt, part?, parts?, recipes: [...] },
-   where each exported recipe carries its photos as base64 JPEG strings in "images".
+   where each exported recipe carries its photos as base64 JPEG strings in "images" (web images stay as their address).
    Large backups are split into parts; every part is a normal, importable file.
    Untagged files (plain recipe or array, e.g. backups from the first version) import only after a warning.
    Lines starting with "#" in ingredients, instructions and notes are section headings. */
@@ -51,6 +52,15 @@ const today = () => { const d = new Date(); return d.getFullYear() + '-' + pad(d
 const fmtDate = iso => new Date(iso + 'T00:00:00').toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
 const byId = id => recipes.find(r => r.id === id);
 const plural = (n, one, many) => n + ' ' + (n === 1 ? one : many);
+/* A web image address: https only, no embedded user name or password. Returns the normalized address or ''. */
+function remoteURL(x) {
+  if (typeof x !== 'string' || x.length > 2000) return '';
+  let u;
+  try { u = new URL(x.trim()); } catch (e) { return ''; }
+  if (u.protocol !== 'https:' || u.username || u.password || !u.hostname) return '';
+  return u.href.length <= 2000 ? u.href : '';
+}
+const isRemote = x => typeof x === 'string' && x.startsWith('https://');
 
 function pref(k, v) {
   try {
@@ -70,7 +80,7 @@ function norm(r, stored) {
     id: clip(r.id, 100).trim() || uid(),
     title: clip(r.title, 300).trim() || 'Untitled',
     text: clip(r.text),
-    images: stored ? imgs.filter(x => typeof x === 'string' && PID.test(x)).slice(0, LIMITS.images) : [],
+    images: stored ? imgs.map(x => typeof x !== 'string' ? '' : PID.test(x) ? x : remoteURL(x)).filter(Boolean).slice(0, LIMITS.images) : [],
     categories: [...new Set((Array.isArray(r.categories) ? r.categories.slice(0, 100) : [])
       .map(c => clip(c, 60).replace(/,/g, ' ').replace(/\s+/g, ' ').trim()).filter(Boolean))].slice(0, 30),
     yield: clip(r.yield, 100), prepTime: clip(r.prepTime, 100), cookTime: clip(r.cookTime, 100), totalTime: clip(r.totalTime, 100),
@@ -83,11 +93,17 @@ function norm(r, stored) {
     updatedAt: Number.isFinite(updated) && updated > 0 ? updated : 0
   };
 }
-/* Base64 photos inside an imported recipe, validated and size-capped. */
+/* Images inside an imported recipe, in order: { url } for web images, { b64 } for photos. Validated and size-capped. */
 function rawImages(r) {
-  return (Array.isArray(r.images) ? r.images.slice(0, LIMITS.images) : [])
-    .filter(x => typeof x === 'string' && x.length > 16 && x.length <= LIMITS.photoB64)
-    .map(x => x.replace(/\s+/g, '')).filter(x => B64.test(x));
+  const out = [];
+  for (const x of (Array.isArray(r.images) ? r.images.slice(0, LIMITS.images) : [])) {
+    if (typeof x !== 'string' || x.length <= 16 || x.length > LIMITS.photoB64) continue;
+    const url = remoteURL(x);
+    if (url) { out.push({ url }); continue; }
+    const b64 = x.replace(/\s+/g, '');
+    if (B64.test(b64)) out.push({ b64 });
+  }
+  return out;
 }
 function setInMemory(rec) {
   const i = recipes.findIndex(x => x.id === rec.id);
@@ -237,6 +253,11 @@ async function photoURL(id) {
   return urls.get(id);
 }
 function photoImg(id) {
+  if (isRemote(id)) {
+    const web = h('img', { alt: '', src: id, referrerpolicy: 'no-referrer', decoding: 'async', loading: 'lazy' });
+    web.addEventListener('error', () => web.classList.add('broken'), { once: true });
+    return web;
+  }
   const img = h('img', { alt: '' });
   photoURL(id).then(u => { if (u) img.src = u; }, () => {});
   return img;
@@ -388,7 +409,7 @@ function fileDialog(title, msg, items, onAllSaved) {
       setKids(row, [h('button', { class: 'btn ghost', disabled: true }, 'Preparing...')]);
       try {
         const { name, obj } = await it.make();
-        const url = URL.createObjectURL(new Blob([JSON.stringify(obj)], { type: 'application/json' }));
+        const url = URL.createObjectURL(new Blob([it.pretty ? JSON.stringify(obj, null, 2) + '\n' : JSON.stringify(obj)], { type: 'application/json' }));
         made.push(url);
         const a = h('a', { class: 'btn', href: url, download: name, onclick: () => {
           saved.add(i); a.textContent = '✓ ' + it.save + ' (tap to save again)';
@@ -472,18 +493,47 @@ const curTheme = () => { const t = pref('rk-theme'); return THEME_KEYS.includes(
 function applyTheme(t) {
   const root = document.documentElement;
   if (t === 'light' || t === 'dark') root.setAttribute('data-theme', t); else root.removeAttribute('data-theme');
-  const b = $('#theme');
-  b.textContent = (t === 'dark' ? '☾ ' : t === 'light' ? '☀ ' : '') + THEME_LABEL[t];
-  b.setAttribute('aria-label', 'Theme: ' + THEME_LABEL[t] + '. Tap to change.');
   const meta = document.querySelector('meta[name=theme-color]');
   if (meta) meta.setAttribute('content', getComputedStyle(root).getPropertyValue('--bg').trim() || '#FAF6EF');
 }
-$('#theme').addEventListener('click', () => {
-  const cur = curTheme(), next = cur === 'auto' ? 'light' : cur === 'light' ? 'dark' : 'auto';
-  pref('rk-theme', next === 'auto' ? null : next);
-  applyTheme(next);
-});
+function setTheme(t) { pref('rk-theme', t === 'auto' ? null : t); applyTheme(t); }
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => applyTheme(curTheme()));
+
+/* ---------- header menu (import, backup, theme) ---------- */
+const importInput = h('input', { type: 'file', accept: '.json,application/json', multiple: true, hidden: true,
+  onchange: e => { const f = Array.from(e.target.files); e.target.value = ''; importFiles(f); } });
+document.body.append(importInput);
+const menuEl = $('#menu'), menuBtn = $('#menu-btn');
+function closeMenu(focusBtn) {
+  if (menuEl.hidden) return;
+  menuEl.hidden = true; menuBtn.setAttribute('aria-expanded', 'false');
+  if (focusBtn) menuBtn.focus();
+}
+function drawMenu() {
+  const ready = !!idb && !S.fatal && !FRAMED, bk = backupInfo(), t = curTheme();
+  const item = (label, fn) => h('button', { class: 'menu-item', type: 'button', onclick: () => { closeMenu(); fn(); } }, label);
+  setKids(menuEl, [
+    ready ? [
+      h('p', { class: 'menu-h' }, 'Backup and template'),
+      item('Export all (backup)', exportAll),
+      item('Empty recipe template', saveTemplate),
+      h('p', { class: 'menu-note' }, 'To add recipes, tap New recipe and pick .json files: backups, exported recipes or a filled-in template. Recipes live on this device only, so back up now and then. ' + bk.text +
+        (S.persisted === true ? ' Storage: kept permanently on this device.' : S.persisted === false ? ' Storage: the browser may clear it if space runs low.' : ''))
+    ] : null,
+    h('p', { class: 'menu-h' }, 'Theme'),
+    h('div', { class: 'seg', role: 'group', 'aria-label': 'Theme' }, THEME_KEYS.map(k =>
+      h('button', { class: 'seg-btn' + (t === k ? ' on' : ''), type: 'button', 'aria-pressed': t === k ? 'true' : 'false',
+        onclick: () => { setTheme(k); drawMenu(); const on = menuEl.querySelector('.seg-btn.on'); if (on) on.focus(); } },(k === 'dark' ? '☾ ' : k === 'light' ? '☀ ' : '') + THEME_LABEL[k])))
+  ]);
+}
+menuBtn.addEventListener('click', () => {
+  if (!menuEl.hidden) { closeMenu(); return; }
+  drawMenu(); menuEl.hidden = false; menuBtn.setAttribute('aria-expanded', 'true');
+  const first = menuEl.querySelector('button'); if (first) first.focus();
+});
+document.addEventListener('click', e => { if (!menuEl.hidden && !e.target.closest('.menu-wrap')) closeMenu(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && !menuEl.hidden) closeMenu(true); });
+menuEl.addEventListener('focusout', e => { if (e.relatedTarget && !e.relatedTarget.closest('.menu-wrap')) closeMenu(); });
 
 /* ---------- navigation (every screen is a history entry, so the phone's back button works) ---------- */
 let after = null, skipDirty = false, formDirty = () => false;
@@ -610,8 +660,6 @@ function viewList() {
   if (S.allCats) cats.sort((a, b) => a.localeCompare(b));
   const chip = (label, val) => h('button', { class: 'chip' + (S.cat === val ? ' on' : ''), 'aria-pressed': S.cat === val ? 'true' : 'false',
     onclick: () => { S.cat = S.cat === val ? '' : val; S.limit = LIMITS.page; render(); } }, label);
-  const file = h('input', { type: 'file', accept: '.json,application/json', multiple: true, hidden: true,
-    onchange: e => { const f = Array.from(e.target.files); e.target.value = ''; importFiles(f); } });
   const sort = h('select', { class: 'select', 'aria-label': 'Sort recipes', onchange: e => {
       if (SORT_KEYS.includes(e.target.value)) { S.sort = e.target.value; pref('rk-sort', S.sort); draw(); } } },
     [['az', 'A to Z'], ['new', 'Recently added'], ['quick', 'Quickest first'], ['rating', 'Top rated'], ['cooked', 'Recently cooked']]
@@ -622,7 +670,7 @@ function viewList() {
   return [
     h('div', { class: 'top' },
       h('div', {}, h('h1', {}, 'Recipes'), h('p', { class: 'meta' }, plural(recipes.length, 'recipe', 'recipes') + ' saved')),
-      sel ? null : h('button', { class: 'btn', onclick: () => openForm(null) }, '+ New recipe')),
+      sel ? null : h('button', { class: 'btn', onclick: () => importInput.click() }, '+ New recipe')),
     remind && !sel ? h('div', { class: 'banner' },
       h('span', {}, bk.days === Infinity ? 'You have no backup yet. Recipes live only on this device.' : 'Your last backup was ' + bk.days + ' days ago.'),
       h('button', { class: 'btn sm', onclick: exportAll }, 'Back up')) : null,
@@ -638,15 +686,7 @@ function viewList() {
     sel ? h('div', { class: 'selbar' },
       h('span', {}, plural(sel.size, 'recipe', 'recipes') + ' selected'),
       h('button', { class: 'btn sm danger-fill', disabled: !sel.size, onclick: deleteSelected }, 'Delete'),
-      h('button', { class: 'btn ghost sm', onclick: () => { S.select = null; render(); } }, 'Cancel')) : null,
-    h('h2', {}, 'Import and backup'),
-    h('p', { class: 'meta' }, 'Import a Recipe Keeper backup or exported recipe (.json). Recipes are stored on this device only, so export a backup now and then.'),
-    h('p', { class: 'meta info' }, bk.text + (S.persisted === true ? ' Storage: kept permanently on this device.'
-      : S.persisted === false ? ' Storage: the browser may clear it if space runs low, so keep backups.' : '')),
-    h('div', { class: 'actions' },
-      h('button', { class: 'btn ghost', onclick: () => file.click() }, 'Import'),
-      h('button', { class: 'btn ghost', onclick: exportAll }, 'Export all'),
-      file)
+      h('button', { class: 'btn ghost sm', onclick: () => { S.select = null; render(); } }, 'Cancel')) : null
   ];
 }
 
@@ -667,7 +707,7 @@ function drawGrid(el, moreEl) {
           h('b', {}, r.title),
           sub ? h('small', {}, sub) : null);
       })
-    : [h('p', { class: 'empty' }, recipes.length ? 'No recipe matches.' : 'Your recipe box is empty. Tap New recipe or import a backup.')]);
+    : [h('p', { class: 'empty' }, recipes.length ? 'No recipe matches.' : 'Your recipe box is empty. Tap New recipe to import a recipe file (.json).')]);
   setKids(moreEl, rs.length > shown.length
     ? [h('button', { class: 'btn ghost more', onclick: () => { S.limit += LIMITS.page; try { drawGrid(el, moreEl); } catch (e) { console.error(e); setKids($('#app'), viewCrash()); } } }, 'Show more (' + (rs.length - shown.length) + ' left)')]
     : []);
@@ -819,6 +859,7 @@ const pack = (list, extra) => ({ format: FORMAT, version: FORMAT_VERSION, export
 async function exportRecipe(r, shareCopy) {
   const images = [];
   for (const id of r.images) {
+    if (isRemote(id)) { images.push(id); continue; }
     try { const p = await getPhoto(id); if (p && p.blob instanceof Blob) images.push(await blobToB64(p.blob)); } catch (e) {}
   }
   const out = { ...r, images };
@@ -835,7 +876,7 @@ async function planParts() {
   const parts = []; let cur = [], size = 0;
   for (const r of [...recipes].sort(byTitle)) {
     let s = JSON.stringify({ ...r, images: [] }).length + 64;
-    for (const id of r.images) s += Math.ceil((sizes.get(id) || 0) * 4 / 3) + 4;
+    for (const id of r.images) s += isRemote(id) ? id.length + 4 : Math.ceil((sizes.get(id) || 0) * 4 / 3) + 4;
     if (cur.length && size + s > LIMITS.part) { parts.push(cur); cur = []; size = 0; }
     cur.push(r); size += s;
   }
@@ -861,6 +902,17 @@ async function exportAll() {
     })),
     () => { pref('rk-last-backup', String(Date.now())); if (!S.id && !S.form) render(); });
 }
+/* An empty, hand-editable recipe file. "images" takes https image addresses. */
+function saveTemplate() {
+  const blank = { title: '', text: '', categories: [], yield: '', prepTime: '', cookTime: '', totalTime: '',
+    ingredients: '', instructions: '', notes: '', nutrition: '', link: '', favorite: false, rating: 0, lastCooked: '', images: [] };
+  fileDialog('Empty recipe template',
+    'Fill in the fields in a text editor, save the file, then tap New recipe to import it. A title is required. ' +
+    'Put one ingredient or step per line, separated by \\n, and start a line with # for a section heading. ' +
+    'For pictures, add image web addresses (https://...) to "images". To add several recipes in one file, copy the block inside "recipes".',
+    [{ label: 'Prepare template', save: 'Save template', pretty: true,
+      make: async () => ({ name: 'recipe-template.json', obj: { format: FORMAT, version: FORMAT_VERSION, recipes: [blank] } }) }]);
+}
 function exportOne(r) {
   const name = safeName(r.title);
   fileDialog('Export recipe', 'A full copy is for your own backups. A share copy is for giving to someone else: it leaves out your notes, rating, favorite and cooking history.', [
@@ -871,12 +923,13 @@ function exportOne(r) {
 
 /* ---------- single recipe ---------- */
 async function duplicate(r) {
-  const photos = [];
+  const photos = [], images = [];
   for (const id of r.images) {
-    try { const p = await getPhoto(id); if (p && p.blob instanceof Blob) photos.push({ id: pid(), blob: p.blob }); } catch (e) {}
+    if (isRemote(id)) { images.push(id); continue; }
+    try { const p = await getPhoto(id); if (p && p.blob instanceof Blob) { const np = { id: pid(), blob: p.blob }; photos.push(np); images.push(np.id); } } catch (e) {}
   }
   const now = Date.now();
-  const c = norm({ ...r, id: uid(), title: r.title + ' (copy)', addedAt: now, updatedAt: now, lastCooked: '', favorite: false, images: photos.map(p => p.id) }, true);
+  const c = norm({ ...r, id: uid(), title: r.title + ' (copy)', addedAt: now, updatedAt: now, lastCooked: '', favorite: false, images }, true);
   if (!(await putRecipe(c, photos))) return;
   setInMemory(c);
   S.id = c.id; done.set(c.id, { i: new Set(), s: new Set() });
@@ -969,7 +1022,7 @@ function viewForm() {
     return h('div', {}, h('label', { for: 'f-' + k }, label), v[k], hint ? h('p', { class: 'hint' }, hint) : null);
   };
   const box = h('div', { class: 'thumbs' });
-  const drawImgs = () => setKids(box, imgs.map((p, i) => h('div', { class: 'th' },
+  const drawImgs = () => setKids(box, imgs.map((p, i) => h('div', { class: 'th' + (isRemote(p.id) ? ' web' : '') },
     p.id ? photoImg(p.id) : h('img', { src: p.url, alt: '' }),
     h('button', { class: 'x', 'aria-label': 'Remove photo', onclick: () => {
       const [x] = imgs.splice(i, 1); if (x && x.url) URL.revokeObjectURL(x.url); drawImgs();
@@ -984,6 +1037,14 @@ function viewForm() {
     }
     drawImgs();
   } });
+  const addWeb = async () => {
+    if (imgs.length >= LIMITS.images) { toast('Max ' + LIMITS.images + ' photos per recipe'); return; }
+    const url = await askImageURL();
+    if (!url) return;
+    if (imgs.some(p => p.id === url)) { toast('That image is already added'); return; }
+    if (imgs.length >= LIMITS.images) { toast('Max ' + LIMITS.images + ' photos per recipe'); return; }
+    imgs.push({ id: url }); drawImgs();
+  };
   const snapshot = () => JSON.stringify([Object.keys(v).map(k => v[k].value), imgs.map(p => p.id || p.url)]);
   let saving = false;
   const onSave = async e => {
@@ -995,7 +1056,7 @@ function viewForm() {
     const photos = imgs.filter(p => !p.id).map(p => ({ id: pid(), blob: p.blob }));
     let pi = 0;
     const ids = imgs.map(p => p.id || photos[pi++].id);
-    const drop = r ? r.images.filter(id => !ids.includes(id)) : [];
+    const drop = r ? r.images.filter(id => !ids.includes(id) && !isRemote(id)) : [];
     const now = Date.now();
     const rec = norm({ ...(r || {}), id: r ? r.id : uid(), addedAt: r ? r.addedAt : now, updatedAt: now, title, text: v.text.value.trim(), images: ids,
       categories: v.categories.value.split(',').map(x => x.trim()).filter(Boolean),
@@ -1020,7 +1081,10 @@ function viewForm() {
     fld('text', 'Description', 2),
     fld('categories', 'Categories', 0, 'Separate with commas.'),
     h('label', {}, 'Photos'), box,
-    h('button', { class: 'btn ghost', onclick: () => pick.click() }, 'Add photo'), pick,
+    h('div', { class: 'actions' },
+      h('button', { class: 'btn ghost', onclick: () => pick.click() }, 'Add photo'),
+      h('button', { class: 'btn ghost', onclick: addWeb }, 'Add from web')), pick,
+    h('p', { class: 'hint' }, 'Photos you add are stored on this device. Web images are shown from their address, so they need an internet connection and disappear if the site removes them.'),
     h('div', { class: 'g2' }, fld('yield', 'Servings'), fld('prepTime', 'Prep time'), fld('cookTime', 'Cook time'), fld('totalTime', 'Total time')),
     fld('ingredients', 'Ingredients', 8, 'One per line. Start a line with # for a section heading.'),
     fld('instructions', 'Instructions', 9, 'One step per line. Start a line with # for a section heading. Times like "20 min" become tap-to-start timers.'),
@@ -1035,6 +1099,48 @@ function viewForm() {
   const initial = snapshot();
   formDirty = () => snapshot() !== initial;
   return out;
+}
+
+/* Asks for a web image address and only accepts it once an image actually loads from it. */
+function canLoad(url) {
+  return new Promise(res => {
+    const img = new Image();
+    const end = ok => { clearTimeout(t); img.onload = img.onerror = null; res(ok); };
+    const t = setTimeout(() => { img.src = ''; end(false); }, 15000);
+    img.referrerPolicy = 'no-referrer';
+    img.onload = () => end(img.naturalWidth > 0 && img.naturalHeight > 0);
+    img.onerror = () => end(false);
+    img.src = url;
+  });
+}
+function askImageURL() {
+  return new Promise(res => {
+    let result = null, busy = false;
+    const inp = h('input', { type: 'url', inputmode: 'url', placeholder: 'https://...', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Image web address' });
+    const msg = h('p', { class: 'hint', role: 'status' });
+    const add = async () => {
+      if (busy) return;
+      const raw = inp.value.trim(), url = remoteURL(raw);
+      if (!url) {
+        msg.textContent = /^http:\/\//i.test(raw) ? 'Only secure addresses (starting with https://) are supported.' : 'Enter the full web address of an image, starting with https://';
+        inp.focus(); return;
+      }
+      busy = true; addBtn.disabled = true; msg.textContent = 'Checking the image...';
+      const ok = await canLoad(url);
+      busy = false; addBtn.disabled = false;
+      if (!d.open) return;
+      if (!ok) { msg.textContent = 'No image could be loaded from that address. Make sure it points to the image itself, not to a web page.'; inp.focus(); return; }
+      result = url; d.close();
+    };
+    inp.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); add(); } });
+    const addBtn = h('button', { class: 'btn', onclick: add }, 'Add image');
+    const d = h('dialog', { class: 'dlg' }, h('h2', {}, 'Add image from the web'),
+      h('p', {}, 'Paste the address of an image. Tip: on most sites you can long-press or right-click an image and choose "Copy image address".'),
+      inp, msg,
+      h('div', { class: 'dlg-actions' }, addBtn, h('button', { class: 'btn ghost', onclick: () => d.close() }, 'Cancel')));
+    d.addEventListener('close', () => { res(result); d.remove(); });
+    document.body.append(d); d.showModal(); inp.focus();
+  });
 }
 
 /* ---------- import (Recipe Keeper .json: a full backup, a backup part, or an exported recipe) ---------- */
@@ -1119,13 +1225,16 @@ async function doImport(files) {
       }
       const prev = old && old.id === rec.id ? old : null;
       if (!rec.addedAt) rec.addedAt = (prev && prev.addedAt) || Date.now();
-      const photos = [];
-      for (const b of imgs) {
+      const photos = [], images = [];
+      for (const it of imgs) {
+        if (it.url) { images.push(it.url); continue; }
         if (imgCount >= LIMITS.importImages || bytes >= LIMITS.importBytes) { lost++; continue; }
-        try { const blob = await toPhoto(b64ToBytes(b)); bytes += blob.size; imgCount++; photos.push({ id: pid(), blob }); }
-        catch (e) { lost++; }
+        try {
+          const blob = await toPhoto(b64ToBytes(it.b64)), id = pid();
+          bytes += blob.size; imgCount++; photos.push({ id, blob }); images.push(id);
+        } catch (e) { lost++; }
       }
-      rec.images = photos.map(p => p.id);
+      rec.images = images;
       if (!(await putRecipe(rec, photos))) { failed.push('stopped early, storage is full'); full = true; break; }
       if (prev) { replaced.push(prev); protect(prev.images); } else added.push(rec);
       setInMemory(rec);
