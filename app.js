@@ -2,7 +2,9 @@
 /* Recipe Keeper
    Recipe fields: id, title, text, images[base64], categories[], yield, prepTime, cookTime, totalTime,
    ingredients, instructions, notes, nutrition, link, favorite, rating (0-5), lastCooked (YYYY-MM-DD),
-   addedAt (ms timestamp). Backups are a JSON array of recipes, a single export is one recipe object.
+   addedAt (ms timestamp).
+   Export file format: { format: "recipe-keeper", version: 1, exportedAt, recipes: [...] }.
+   Untagged files (plain recipe or array, e.g. backups from the first version) import only after a warning.
    Lines starting with "#" in ingredients, instructions and notes are section headings. */
 
 const LIMITS = {
@@ -280,7 +282,7 @@ function viewList() {
     h('p', { class: 'meta' }, 'Import a Recipe Keeper backup or exported recipe (.json). Recipes are stored on this device only, so export a backup now and then.'),
     h('div', { class: 'actions' },
       h('button', { class: 'btn ghost', onclick: () => file.click() }, 'Import'),
-      h('button', { class: 'btn ghost', onclick: () => recipes.length ? dl('recipe-keeper-backup-' + today() + '.json', recipes) : toast('Nothing to export yet') }, 'Export all'),
+      h('button', { class: 'btn ghost', onclick: () => recipes.length ? dl('recipe-keeper-backup-' + today() + '.json', pack(recipes)) : toast('Nothing to export yet') }, 'Export all'),
       file)
   ];
 }
@@ -505,7 +507,7 @@ function viewRecipe() {
     h('div', { class: 'actions mt no-print' },
       h('button', { class: 'btn', onclick: () => go(() => { S.form = { id: r.id }; }) }, 'Edit'),
       h('button', { class: 'btn ghost', onclick: () => {
-        dl((r.title.replace(/[\\/:*?"<>|]+/g, '').trim() || 'recipe') + '.json', r);
+        dl((r.title.replace(/[\\/:*?"<>|]+/g, '').trim() || 'recipe') + '.json', pack([r]));
       } }, 'Export'))
   ];
 }
@@ -575,14 +577,24 @@ function viewForm() {
 
 /* ---------- import (Recipe Keeper .json: a full backup or a single exported recipe) ---------- */
 class ImportError extends Error {}
+const FORMAT = 'recipe-keeper', FORMAT_VERSION = 1;
+const pack = list => ({ format: FORMAT, version: FORMAT_VERSION, exportedAt: new Date().toISOString(), recipes: list });
+/* Returns { list, tagged }. Tagged = carries the Recipe Keeper format stamp. */
 async function readFile(f) {
   if (f.size > LIMITS.file) throw new ImportError('too large');
   if (!/\.json$/i.test(f.name)) throw new ImportError('not a .json file');
   let j;
   try { j = JSON.parse(await f.text()); } catch (e) { throw new ImportError('not valid JSON'); }
-  const list = Array.isArray(j) ? j : [j];
+  let list, tagged = false;
+  if (j && typeof j === 'object' && !Array.isArray(j) && 'format' in j) {
+    if (j.format !== FORMAT || !Number.isInteger(j.version) || j.version < 1) throw new ImportError('not a Recipe Keeper file');
+    if (j.version > FORMAT_VERSION) throw new ImportError('made by a newer version of Recipe Keeper');
+    if (!Array.isArray(j.recipes)) throw new ImportError('damaged Recipe Keeper file');
+    list = j.recipes; tagged = true;
+  } else list = Array.isArray(j) ? j : [j];
   if (list.length > LIMITS.recipes) throw new ImportError('too many recipes');
-  return list.filter(x => x && typeof x === 'object' && !Array.isArray(x) && typeof x.title === 'string' && x.title.trim());
+  list = list.filter(x => x && typeof x === 'object' && !Array.isArray(x) && typeof x.title === 'string' && x.title.trim());
+  return { list, tagged };
 }
 /* Imported photos go through the same canvas re-encode as camera photos, which strips metadata. */
 async function cleanImages(list) {
@@ -597,10 +609,23 @@ async function importFiles(files) {
   if (importing || !files.length) return;
   importing = true;
   try {
-    const raw = [], failed = [];
+    const raw = [], untagged = [], failed = [];
     for (const f of files) {
-      try { const list = await readFile(f); if (list.length) raw.push(...list); else failed.push(f.name + ' (no recipes)'); }
-      catch (e) { failed.push(f.name + ' (' + (e instanceof ImportError ? e.message : 'unreadable') + ')'); }
+      try {
+        const { list, tagged } = await readFile(f);
+        if (!list.length) failed.push(f.name + ' (no recipes)');
+        else if (tagged) raw.push(...list);
+        else untagged.push({ name: f.name, list });
+      } catch (e) { failed.push(f.name + ' (' + (e instanceof ImportError ? e.message : 'unreadable') + ')'); }
+    }
+    if (untagged.length) {
+      const names = untagged.map(u => u.name).join(', ');
+      const ok = await choose(untagged.length === 1 ? 'Unrecognized file' : 'Unrecognized files',
+        names + (untagged.length === 1 ? ' was' : ' were') + ' not made by this version of Recipe Keeper (for example an old backup). Only import if you trust where it came from.',
+        [['yes', 'Import anyway', 'btn'], ['no', 'Skip ' + (untagged.length === 1 ? 'it' : 'them')], ['cancel', 'Cancel import']]);
+      if (!ok || ok === 'cancel') return;
+      if (ok === 'yes') for (const u of untagged) raw.push(...u.list);
+      else for (const u of untagged) failed.push(u.name + ' (skipped, not a Recipe Keeper file)');
     }
     if (!raw.length) { toast('Nothing imported. ' + failed.join(', ')); return; }
     const recs = raw.map(norm);
