@@ -1,20 +1,17 @@
 'use strict';
 /* Recipe Keeper
-   Data model = Mela's .melarecipe format (id, title, text, images[base64], categories[], yield,
-   prepTime, cookTime, totalTime, ingredients, instructions, notes, nutrition, link)
-   + favorite, rating (0-5), lastCooked (YYYY-MM-DD), addedAt (ms timestamp).
+   Recipe fields: id, title, text, images[base64], categories[], yield, prepTime, cookTime, totalTime,
+   ingredients, instructions, notes, nutrition, link, favorite, rating (0-5), lastCooked (YYYY-MM-DD),
+   addedAt (ms timestamp). Backups are a JSON array of recipes, a single export is one recipe object.
    Lines starting with "#" in ingredients, instructions and notes are section headings. */
 
 const LIMITS = {
   file: 50 * 1024 * 1024,       // max size of one imported file
-  unzipped: 150 * 1024 * 1024,  // max total decompressed size of one .melarecipes archive
-  entries: 5000,                // max files inside one archive
+  recipes: 5000,                // max recipes in one imported file
   images: 12,                   // max photos per recipe
   pixels: 60e6,                 // max photo resolution accepted for decoding
   field: 200000                 // max characters per text field
 };
-const MELA = ['id', 'title', 'text', 'images', 'categories', 'yield', 'prepTime', 'cookTime', 'totalTime',
-  'ingredients', 'instructions', 'notes', 'nutrition', 'link'];
 
 let idb = null, recipes = [];
 const S = { id: null, form: null, q: '', cat: '', sort: pref('rk-sort') || 'az', scale: 1 };
@@ -265,7 +262,7 @@ function viewList() {
   const cats = [...new Set(recipes.flatMap(r => r.categories))].sort((a, b) => a.localeCompare(b));
   const chip = (label, val) => h('button', { class: 'chip' + (S.cat === val ? ' on' : ''), 'aria-pressed': S.cat === val ? 'true' : 'false',
     onclick: () => { S.cat = S.cat === val ? '' : val; render(); } }, label);
-  const file = h('input', { type: 'file', accept: '.melarecipe,.melarecipes,.json,application/json,application/zip', multiple: true, hidden: true,
+  const file = h('input', { type: 'file', accept: '.json,application/json', multiple: true, hidden: true,
     onchange: e => { const f = [...e.target.files]; e.target.value = ''; importFiles(f); } });
   const sort = h('select', { class: 'select', 'aria-label': 'Sort recipes', onchange: e => { S.sort = e.target.value; pref('rk-sort', S.sort); drawGrid(grid); } },
     ...[['az', 'A to Z'], ['new', 'Recently added'], ['quick', 'Quickest first'], ['rating', 'Top rated'], ['cooked', 'Recently cooked']]
@@ -280,7 +277,7 @@ function viewList() {
     h('div', { class: 'chips' }, recipes.some(r => r.favorite) ? chip('★ Favorites', '★') : null, ...cats.map(c => chip(c, c))),
     grid,
     h('h2', {}, 'Import and backup'),
-    h('p', { class: 'meta' }, 'Import .melarecipe or .melarecipes files exported from Mela, or a Recipe Keeper backup. Recipes are stored on this device only, so export a backup now and then.'),
+    h('p', { class: 'meta' }, 'Import a Recipe Keeper backup or exported recipe (.json). Recipes are stored on this device only, so export a backup now and then.'),
     h('div', { class: 'actions' },
       h('button', { class: 'btn ghost', onclick: () => file.click() }, 'Import'),
       h('button', { class: 'btn ghost', onclick: () => recipes.length ? dl('recipe-keeper-backup-' + today() + '.json', recipes) : toast('Nothing to export yet') }, 'Export all'),
@@ -298,7 +295,7 @@ function drawGrid(el) {
           h('b', {}, r.title),
           sub ? h('small', {}, sub) : null);
       })
-    : [h('p', { class: 'empty' }, recipes.length ? 'No recipe matches.' : 'Your recipe box is empty. Import from Mela or tap New recipe.')]));
+    : [h('p', { class: 'empty' }, recipes.length ? 'No recipe matches.' : 'Your recipe box is empty. Tap New recipe or import a backup.')]));
 }
 
 /* ---------- serving scaler ---------- */
@@ -508,8 +505,7 @@ function viewRecipe() {
     h('div', { class: 'actions mt no-print' },
       h('button', { class: 'btn', onclick: () => go(() => { S.form = { id: r.id }; }) }, 'Edit'),
       h('button', { class: 'btn ghost', onclick: () => {
-        const out = {}; for (const f of MELA) out[f] = r[f]; out.favorite = r.favorite;
-        dl((r.title.replace(/[\\/:*?"<>|]+/g, '').trim() || 'recipe') + '.melarecipe', out);
+        dl((r.title.replace(/[\\/:*?"<>|]+/g, '').trim() || 'recipe') + '.json', r);
       } }, 'Export'))
   ];
 }
@@ -577,63 +573,16 @@ function viewForm() {
   ];
 }
 
-/* ---------- import (.melarecipe, .melarecipes zip, or backup .json) ---------- */
+/* ---------- import (Recipe Keeper .json: a full backup or a single exported recipe) ---------- */
 class ImportError extends Error {}
-async function inflate(data, max) {
-  const rd = new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader();
-  const parts = []; let len = 0;
-  for (;;) {
-    const { done: end, value } = await rd.read();
-    if (end) break;
-    len += value.length;
-    if (len > max) { rd.cancel().catch(() => {}); throw new ImportError('too large'); }
-    parts.push(value);
-  }
-  const out = new Uint8Array(len); let o = 0;
-  for (const p of parts) { out.set(p, o); o += p.length; }
-  return out;
-}
-async function unzip(buf) {
-  const v = new DataView(buf), u = new Uint8Array(buf), td = new TextDecoder(), out = [], size = buf.byteLength;
-  const need = (o, n) => { if (o < 0 || o + n > size) throw new ImportError('damaged archive'); };
-  let e = size - 22;
-  const stop = Math.max(0, e - 65557);
-  while (e >= stop && v.getUint32(e, true) !== 0x06054b50) e--;
-  if (e < stop) throw new ImportError('damaged archive');
-  let n = v.getUint16(e + 10, true), p = v.getUint32(e + 16, true), total = 0;
-  if (n > LIMITS.entries) throw new ImportError('too many files');
-  while (n--) {
-    need(p, 46);
-    if (v.getUint32(p, true) !== 0x02014b50) throw new ImportError('damaged archive');
-    const m = v.getUint16(p + 10, true), cs = v.getUint32(p + 20, true), nl = v.getUint16(p + 28, true),
-      xl = v.getUint16(p + 30, true), cl = v.getUint16(p + 32, true), lo = v.getUint32(p + 42, true);
-    need(p + 46, nl);
-    const name = td.decode(u.subarray(p + 46, p + 46 + nl));
-    p += 46 + nl + xl + cl;
-    if (!name.endsWith('.melarecipe') || name.includes('__MACOSX')) continue;
-    need(lo, 30);
-    const s = lo + 30 + v.getUint16(lo + 26, true) + v.getUint16(lo + 28, true);
-    need(s, cs);
-    let data = u.subarray(s, s + cs);
-    if (m === 8) data = await inflate(data, LIMITS.unzipped - total);
-    else if (m !== 0) continue;
-    total += data.length;
-    if (total > LIMITS.unzipped) throw new ImportError('too large');
-    out.push(td.decode(data));
-  }
-  return out;
-}
 async function readFile(f) {
   if (f.size > LIMITS.file) throw new ImportError('too large');
-  const buf = await f.arrayBuffer(), u = new Uint8Array(buf);
-  const texts = u[0] === 0x50 && u[1] === 0x4B ? await unzip(buf) : [new TextDecoder().decode(buf)];
-  const out = [];
-  for (const t of texts) {
-    let j;
-    try { j = JSON.parse(t); } catch (e) { continue; }
-    for (const x of [].concat(j)) if (x && typeof x === 'object' && x.title) out.push(x);
-  }
-  return out;
+  if (!/\.json$/i.test(f.name)) throw new ImportError('not a .json file');
+  let j;
+  try { j = JSON.parse(await f.text()); } catch (e) { throw new ImportError('not valid JSON'); }
+  const list = Array.isArray(j) ? j : [j];
+  if (list.length > LIMITS.recipes) throw new ImportError('too many recipes');
+  return list.filter(x => x && typeof x === 'object' && !Array.isArray(x) && typeof x.title === 'string' && x.title.trim());
 }
 /* Imported photos go through the same canvas re-encode as camera photos, which strips metadata. */
 async function cleanImages(list) {
