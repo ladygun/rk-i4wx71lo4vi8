@@ -483,6 +483,14 @@ function awakeBtn() {
   paint();
   return b;
 }
+// One toggle, pinned in the sticky header, shown only while a recipe or the form is open.
+const awakeEl = awakeBtn();
+$('.menu-wrap').before(awakeEl);
+function showAwake() {
+  const show = !FRAMED && !S.fatal && !!(S.id || S.form);
+  awakeEl.hidden = !show;
+  $('.bar').classList.toggle('with-awake', show);
+}
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') { keepAwake(); tick(); }
 });
@@ -579,6 +587,7 @@ function render() {
   setKids($('#app'), [].concat(v));
   scrollTo(0, y);
   tick();
+  showAwake();
   keepAwake();
 }
 function viewFramed() {
@@ -667,6 +676,13 @@ function viewList() {
   const bk = backupInfo();
   const remind = recipes.length && bk.days > 30;
   const sel = S.select;
+  // Search box with a clear (x) button that shows only while there is text.
+  const clearBtn = h('button', { type: 'button', class: 'clear', 'aria-label': 'Clear search', hidden: !S.q,
+    onclick: () => { search.value = ''; setQuery(''); search.focus(); } }, h('span', { 'aria-hidden': 'true' }, '✕'));
+  const setQuery = v => { S.q = v; S.limit = LIMITS.page; clearBtn.hidden = !v; draw(); };
+  const search = h('input', { type: 'search', placeholder: 'Search titles, ingredients, steps', value: S.q, 'aria-label': 'Search recipes',
+    oninput: e => setQuery(e.target.value),
+    onkeydown: e => { if (e.key === 'Escape' && search.value) { e.preventDefault(); search.value = ''; setQuery(''); } } });
   return [
     h('div', { class: 'top' },
       h('div', {}, h('h1', {}, 'Recipes'), h('p', { class: 'meta' }, plural(recipes.length, 'recipe', 'recipes') + ' saved')),
@@ -674,8 +690,7 @@ function viewList() {
     remind && !sel ? h('div', { class: 'banner' },
       h('span', {}, bk.days === Infinity ? 'You have no backup yet. Recipes live only on this device.' : 'Your last backup was ' + bk.days + ' days ago.'),
       h('button', { class: 'btn sm', onclick: exportAll }, 'Back up')) : null,
-    h('input', { type: 'search', placeholder: 'Search titles, ingredients, steps', value: S.q, 'aria-label': 'Search recipes',
-      oninput: e => { S.q = e.target.value; S.limit = LIMITS.page; draw(); } }),
+    h('div', { class: 'search' }, search, clearBtn),
     recipes.length ? h('div', { class: 'tools' }, sort,
       h('button', { class: 'btn ghost sm', onclick: surprise }, '🎲 Surprise me'),
       h('button', { class: 'btn ghost sm', 'aria-pressed': sel ? 'true' : 'false', onclick: () => { S.select = sel ? null : new Set(); render(); } }, sel ? 'Cancel' : 'Select')) : null,
@@ -971,7 +986,7 @@ function viewRecipe() {
   return [
     h('div', { class: 'top no-print' },
       h('button', { class: 'link', onclick: () => goBack() }, '← All recipes'),
-      h('div', { class: 'top-r' }, awakeBtn(), h('button', { class: 'star', 'aria-label': r.favorite ? 'Remove from favorites' : 'Add to favorites', 'aria-pressed': r.favorite ? 'true' : 'false',
+      h('div', { class: 'top-r' }, h('button', { class: 'star', 'aria-label': r.favorite ? 'Remove from favorites' : 'Add to favorites', 'aria-pressed': r.favorite ? 'true' : 'false',
         onclick: () => patchAndRender(r, { favorite: !r.favorite }) }, r.favorite ? '★' : '☆'))),
     r.images.length ? h('div', { class: 'hero' }, r.images.map(photoImg)) : null,
     h('h1', {}, r.title),
@@ -1076,7 +1091,7 @@ function viewForm() {
     goHome(() => { render(); scrollTo(0, 0); toast('Recipe deleted', { label: 'Undo', fn: () => restoreRecipes([r]) }); }, true);
   };
   const out = [
-    h('div', { class: 'top' }, h('h1', {}, r ? 'Edit recipe' : 'New recipe'), awakeBtn()),
+    h('h1', {}, r ? 'Edit recipe' : 'New recipe'),
     fld('title', 'Title', 0, '', 'e.g. Chili con carne'),
     fld('text', 'Description', 2),
     fld('categories', 'Categories', 0, 'Separate with commas.'),
