@@ -1,7 +1,7 @@
 'use strict';
 /* Recipe Keeper
    Recipe fields: id, title, text, images[photo ids or https image addresses], categories[], yield, prepTime, cookTime, totalTime,
-   ingredients, instructions, notes, nutrition, link, favorite, rating (0-5), lastCooked (YYYY-MM-DD),
+   ingredients, instructions, notes, nutrition, link, favorite, lastCooked (YYYY-MM-DD),
    addedAt, updatedAt (ms timestamps). Photos live in their own store as JPEG Blobs, loaded only when shown.
    Web images are never downloaded or stored: only their https address is kept, and they load from the web when shown.
    Export file format: { format: "recipe-keeper", version: 1, exportedAt, part?, parts?, recipes: [...] },
@@ -30,7 +30,9 @@ const LIMITS = {
   page: 300               // recipe tiles shown before "show more"
 };
 const FRAMED = (() => { try { return window.top !== window.self; } catch (e) { return true; } })();
-const SORT_KEYS = ['az', 'new', 'quick', 'rating', 'cooked'];
+// Replaced with the release date and time (UTC) on every deploy, see .github/workflows/static.yml. Keep it on one line.
+const APP_VERSION = 'dev';
+const SORT_KEYS = ['az', 'new', 'cooked'];
 const THEME_KEYS = ['auto', 'light', 'dark'];
 
 let idb = null, recipes = [];
@@ -74,7 +76,7 @@ function pref(k, v) {
    stored = true keeps photo ids (records from this device); imports get photos separately. */
 function norm(r, stored) {
   if (!r || typeof r !== 'object' || Array.isArray(r)) throw new Error('not a recipe');
-  const rating = toNum(r.rating), added = toNum(r.addedAt), updated = toNum(r.updatedAt);
+  const added = toNum(r.addedAt), updated = toNum(r.updatedAt);
   const imgs = Array.isArray(r.images) ? r.images.slice(0, 50) : [];
   return {
     id: clip(r.id, 100).trim() || uid(),
@@ -87,7 +89,6 @@ function norm(r, stored) {
     ingredients: clip(r.ingredients), instructions: clip(r.instructions), notes: clip(r.notes), nutrition: clip(r.nutrition),
     link: clip(r.link, 2000).trim(),
     favorite: r.favorite === true,
-    rating: Number.isFinite(rating) ? Math.max(0, Math.min(5, Math.round(rating))) : 0,
     lastCooked: /^\d{4}-\d{2}-\d{2}$/.test(str(r.lastCooked)) ? str(r.lastCooked) : '',
     addedAt: Number.isFinite(added) && added > 0 ? added : 0,
     updatedAt: Number.isFinite(updated) && updated > 0 ? updated : 0
@@ -528,6 +529,8 @@ function drawMenu() {
       h('p', { class: 'menu-note' }, 'To add recipes, tap New recipe and pick .json files: backups, exported recipes or a filled-in template. Recipes live on this device only, so back up now and then. ' + bk.text +
         (S.persisted === true ? ' Storage: kept permanently on this device.' : S.persisted === false ? ' Storage: the browser may clear it if space runs low.' : ''))
     ] : null,
+    h('p', { class: 'menu-h' }, 'App version'),
+    h('div', { class: 'ver' }, verInfo()),
     h('p', { class: 'menu-h' }, 'Theme'),
     h('div', { class: 'seg', role: 'group', 'aria-label': 'Theme' }, THEME_KEYS.map(k =>
       h('button', { class: 'seg-btn' + (t === k ? ' on' : ''), type: 'button', 'aria-pressed': t === k ? 'true' : 'false',
@@ -538,7 +541,54 @@ menuBtn.addEventListener('click', () => {
   if (!menuEl.hidden) { closeMenu(); return; }
   drawMenu(); menuEl.hidden = false; menuBtn.setAttribute('aria-expanded', 'true');
   const first = menuEl.querySelector('button'); if (first) first.focus();
+  checkVersion(60 * 1000);
 });
+
+/* ---------- app version ----------
+   The page cannot fetch (its CSP has connect-src 'none'), so it asks the service worker,
+   which reads APP_VERSION from the published app.js. */
+const VER = { latest: null, state: 'idle', at: 0 };
+function askLatest() {
+  const sw = navigator.serviceWorker && navigator.serviceWorker.controller;
+  if (!sw || typeof MessageChannel !== 'function') return Promise.resolve(null);
+  return new Promise(res => {
+    const ch = new MessageChannel();
+    const t = setTimeout(() => { ch.port1.close(); res(null); }, 6000);
+    ch.port1.onmessage = e => {
+      clearTimeout(t); ch.port1.close();
+      const v = e.data && typeof e.data.version === 'string' && /^[\w.:-]{1,40}$/.test(e.data.version) ? e.data.version : null;
+      res(v);
+    };
+    try { sw.postMessage({ type: 'rk-version' }, [ch.port2]); } catch (err) { clearTimeout(t); res(null); }
+  });
+}
+async function checkVersion(maxAge) {
+  if (VER.state === 'checking' || (VER.at && Date.now() - VER.at < maxAge)) return;
+  VER.state = 'checking';
+  paintVer();
+  const v = await askLatest();
+  VER.at = Date.now();
+  if (v) VER.latest = v;
+  VER.state = v ? 'done' : 'failed';
+  const newer = !!VER.latest && VER.latest !== APP_VERSION;
+  const dot = menuBtn.querySelector('.dot');
+  if (newer && !dot) menuBtn.append(h('span', { class: 'dot', 'aria-hidden': 'true' }));
+  if (!newer && dot) dot.remove();
+  menuBtn.setAttribute('aria-label', newer ? 'Menu, update available' : 'Menu');
+  paintVer();
+}
+function paintVer() { const el = menuEl.querySelector('.ver'); if (el) setKids(el, verInfo()); }
+function verInfo() {
+  const mine = h('b', {}, APP_VERSION);
+  if (VER.latest && VER.latest !== APP_VERSION) return [
+    'Your current app version is ', mine, ', the latest is ', h('b', {}, VER.latest), '. Restart the app to update.',
+    h('button', { class: 'btn sm', type: 'button', onclick: () => location.reload() }, 'Restart now')];
+  if (VER.latest) return ['Your current app version is ', mine, '. You have the latest version.'];
+  if (VER.state === 'checking') return ['Your current app version is ', mine, '. Checking for updates...'];
+  return ['Your current app version is ', mine, '. ', VER.state === 'failed'
+    ? 'Could not check for updates right now. Are you offline?' : 'Updates are checked when you open this menu.'];
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkVersion(30 * 60 * 1000); });
 document.addEventListener('click', e => { if (!menuEl.hidden && !e.target.closest('.menu-wrap')) closeMenu(); });
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && !menuEl.hidden) closeMenu(true); });
 menuEl.addEventListener('focusout', e => { if (e.relatedTarget && !e.relatedTarget.closest('.menu-wrap')) closeMenu(); });
@@ -614,39 +664,18 @@ function viewCrash() {
 
 /* ---------- times ---------- */
 const HOUR_U = /^(h|hr|hrs|hour|hours|ore|ora|oră)$/i;
-function minutesOf(s) {
-  s = str(s);
-  const iso = s.match(/^P(?:T)?(?:(\d{1,4})H)?(?:(\d{1,4})M)?$/i);
-  if (iso && (iso[1] || iso[2])) return (+iso[1] || 0) * 60 + (+iso[2] || 0);
-  let t = 0, hit = false;
-  for (const m of s.matchAll(/(?<![\d.,])(\d{1,5}(?:[.,]\d{1,2})?)\s{0,3}(hours|hour|hrs|hr|h|ore|oră|ora|minutes|minute|minut|mins|min|m)(?!\p{L})/giu)) {
-    hit = true;
-    const v = parseFloat(m[1].replace(',', '.'));
-    t += HOUR_U.test(m[2]) ? v * 60 : v;
-  }
-  if (!hit && /^\s*\d{1,5}\s*$/.test(s)) return +s;
-  return hit ? t : Infinity;
-}
-const timeOf = r => r.totalTime ? minutesOf(r.totalTime) : minutesOf(r.prepTime) + minutesOf(r.cookTime);
 
 /* ---------- recipe list ---------- */
 const byTitle = (a, b) => a.title.localeCompare(b.title);
 const SORTS = new Map([
   ['az', byTitle],
   ['new', (a, b) => (b.addedAt - a.addedAt) || byTitle(a, b)],
-  ['quick', (a, b) => (timeOf(a) - timeOf(b)) || byTitle(a, b)],
-  ['rating', (a, b) => (b.rating - a.rating) || byTitle(a, b)],
   ['cooked', (a, b) => b.lastCooked.localeCompare(a.lastCooked) || byTitle(a, b)]
 ]);
 function filtered() {
   const q = S.q.trim().toLowerCase();
   return recipes.filter(r => (S.cat === '★' ? r.favorite : !S.cat || r.categories.includes(S.cat)) &&
     (!q || [r.title, r.text, r.categories.join(' '), r.ingredients, r.instructions, r.notes].join(' ').toLowerCase().includes(q)));
-}
-function surprise() {
-  const list = filtered();
-  if (!list.length) { toast(recipes.length ? 'Nothing matches the current filter' : 'Add a few recipes first'); return; }
-  openRecipe(list[Math.floor(Math.random() * list.length)].id);
 }
 function backupInfo() {
   const t = Number(pref('rk-last-backup'));
@@ -671,7 +700,7 @@ function viewList() {
     onclick: () => { S.cat = S.cat === val ? '' : val; S.limit = LIMITS.page; render(); } }, label);
   const sort = h('select', { class: 'select', 'aria-label': 'Sort recipes', onchange: e => {
       if (SORT_KEYS.includes(e.target.value)) { S.sort = e.target.value; pref('rk-sort', S.sort); draw(); } } },
-    [['az', 'A to Z'], ['new', 'Recently added'], ['quick', 'Quickest first'], ['rating', 'Top rated'], ['cooked', 'Recently cooked']]
+    [['az', 'A to Z'], ['new', 'Recently added'], ['cooked', 'Recently cooked']]
       .map(([v, l]) => h('option', { value: v, selected: S.sort === v }, l)));
   const bk = backupInfo();
   const remind = recipes.length && bk.days > 30;
@@ -692,14 +721,15 @@ function viewList() {
       h('button', { class: 'btn sm', onclick: exportAll }, 'Back up')) : null,
     h('div', { class: 'search' }, search, clearBtn),
     recipes.length ? h('div', { class: 'tools' }, sort,
-      h('button', { class: 'btn ghost sm', onclick: surprise }, '🎲 Surprise me'),
       h('button', { class: 'btn ghost sm', 'aria-pressed': sel ? 'true' : 'false', onclick: () => { S.select = sel ? null : new Set(); render(); } }, sel ? 'Cancel' : 'Select')) : null,
     h('div', { class: 'chips' }, recipes.some(r => r.favorite) ? chip('★ Favorites', '★') : null, cats.map(c => chip(c, c)),
       hidden ? h('button', { class: 'chip', onclick: () => { S.allCats = true; render(); } }, '+' + hidden + ' more') : null,
       S.allCats && counts.size > LIMITS.chips ? h('button', { class: 'chip', onclick: () => { S.allCats = false; render(); } }, 'Fewer') : null),
     grid, more,
     sel ? h('div', { class: 'selbar' },
-      h('span', {}, plural(sel.size, 'recipe', 'recipes') + ' selected'),
+      h('span', {}, plural(sel.size, 'recipe', 'recipes') + ' selected' + (sel.size ? '' : '. Tap recipes to select them.')),
+      h('button', { class: 'btn sm', disabled: !sel.size, onclick: () => shareJson([...sel].map(byId).filter(Boolean)) }, 'Share'),
+      h('button', { class: 'btn sm', disabled: !sel.size, onclick: editSelectedCategories }, 'Edit'),
       h('button', { class: 'btn sm danger-fill', disabled: !sel.size, onclick: deleteSelected }, 'Delete'),
       h('button', { class: 'btn ghost sm', onclick: () => { S.select = null; render(); } }, 'Cancel')) : null
   ];
@@ -710,9 +740,9 @@ function drawGrid(el, moreEl) {
   const shown = rs.slice(0, S.limit), sel = S.select;
   setKids(el, shown.length
     ? shown.map(r => {
-        const sub = [r.totalTime, r.rating ? '★ ' + r.rating : ''].filter(Boolean).join('  ·  ');
+        const sub = r.totalTime;
         const on = sel && sel.has(r.id);
-        return h('button', { class: 'tile' + (on ? ' sel' : ''), 'aria-pressed': sel ? (on ? 'true' : 'false') : null,
+        const tile = h('button', { class: 'tile' + (on ? ' sel' : ''), 'aria-pressed': sel ? (on ? 'true' : 'false') : null,
           onclick: () => {
             if (!sel) { openRecipe(r.id); return; }
             on ? sel.delete(r.id) : sel.add(r.id);
@@ -721,6 +751,11 @@ function drawGrid(el, moreEl) {
           r.images[0] ? photoImg(r.images[0]) : h('span', { class: 'ph', 'aria-hidden': 'true' }, r.title.charAt(0).toUpperCase()),
           h('b', {}, r.title),
           sub ? h('small', {}, sub) : null);
+        // One-tap favorite. Hidden while selecting, where the corner shows the selection check.
+        return h('div', { class: 'tile-wrap' }, tile, sel ? null : h('button', { class: 'fav',
+          'aria-label': (r.favorite ? 'Remove from favorites: ' : 'Add to favorites: ') + r.title, 'aria-pressed': r.favorite ? 'true' : 'false',
+          onclick: () => patchAndRender(r, { favorite: !r.favorite }, r.favorite ? 'Removed from favorites' : 'Added to favorites') },
+          h('span', { 'aria-hidden': 'true' }, r.favorite ? '★' : '☆')));
       })
     : [h('p', { class: 'empty' }, recipes.length ? 'No recipe matches.' : 'Your recipe box is empty. Tap New recipe to import a recipe file (.json).')]);
   setKids(moreEl, rs.length > shown.length
@@ -734,6 +769,62 @@ async function deleteSelected() {
   protect(list.flatMap(r => r.images));
   S.select = null; render();
   toast(plural(list.length, 'recipe', 'recipes') + ' deleted', { label: 'Undo', fn: () => restoreRecipes(list) });
+}
+/* Bulk edit of categories only. Each category is "on" (all selected have it), "off" (none) or "some".
+   Tapping sets it on or off for every selected recipe; a "some" category nobody taps stays as it is. */
+function editSelectedCategories() {
+  const list = [...S.select].map(byId).filter(Boolean);
+  if (!list.length) return;
+  const all = [...new Set(recipes.flatMap(r => r.categories))].sort((a, b) => a.localeCompare(b));
+  const state = new Map(all.map(c => {
+    const n = list.filter(r => r.categories.includes(c)).length;
+    return [c, n === list.length ? 'on' : n ? 'some' : 'off'];
+  }));
+  const chipFor = c => {
+    const b = h('button', { type: 'button', class: 'chip' });
+    const paint = () => {
+      const s = state.get(c);
+      b.className = 'chip' + (s === 'on' ? ' on' : s === 'some' ? ' part' : '');
+      b.setAttribute('aria-pressed', s === 'on' ? 'true' : s === 'some' ? 'mixed' : 'false');
+      b.textContent = s === 'some' ? c + ' (' + list.filter(r => r.categories.includes(c)).length + ' of ' + list.length + ')' : c;
+    };
+    b.addEventListener('click', () => { state.set(c, state.get(c) === 'on' ? 'off' : 'on'); paint(); });
+    paint();
+    return b;
+  };
+  const add = h('input', { type: 'text', placeholder: 'e.g. Soup, Quick dinner', 'aria-label': 'New categories',
+    onkeydown: e => { if (e.key === 'Enter') { e.preventDefault(); save(); } } });
+  const d = h('dialog', { class: 'dlg' },
+    h('h2', {}, 'Edit categories'),
+    h('p', {}, 'Changes apply to ' + plural(list.length, 'selected recipe', 'selected recipes') + '. Tap a category to add it to all of them, tap again to remove it from all of them.' +
+      (all.some(c => state.get(c) === 'some') ? ' Dashed categories (like "1 of ' + list.length + '") are on only some of them and stay that way unless you tap them.' : '')),
+    all.length ? h('div', { class: 'tags cat-pick' }, all.map(chipFor)) : h('p', { class: 'meta' }, 'No categories yet.'),
+    h('label', {}, 'Add new categories'), add, h('p', { class: 'hint' }, 'Separate with commas.'),
+    h('div', { class: 'dlg-actions' },
+      h('button', { class: 'btn', onclick: () => save() }, 'Save'),
+      h('button', { class: 'btn ghost', onclick: () => d.close() }, 'Cancel')));
+  let busy = false;
+  async function save() {
+    if (busy) return;
+    busy = true;
+    const extra = add.value.split(',').map(x => x.trim()).filter(Boolean);
+    const now = Date.now(), before = [], after = [];
+    for (const r of list) {
+      let cats = r.categories.filter(c => state.get(c) !== 'off');
+      for (const c of [...all.filter(c => state.get(c) === 'on'), ...extra]) if (!cats.includes(c)) cats.push(c);
+      const rec = norm({ ...r, categories: cats, updatedAt: now }, true);
+      if (rec.categories.join('\n') === r.categories.join('\n')) continue;
+      before.push(r); after.push(rec);
+    }
+    if (!after.length) { d.close(); toast('Nothing changed'); return; }
+    if (!(await putRecipes(after))) { busy = false; return; }
+    after.forEach(setInMemory);
+    d.close();
+    S.select = null; render();
+    toast('Categories updated on ' + plural(after.length, 'recipe', 'recipes'), { label: 'Undo', fn: () => restoreRecipes(before) });
+  }
+  d.addEventListener('close', () => d.remove());
+  document.body.append(d); d.showModal();
 }
 
 /* ---------- serving scaler ---------- */
@@ -789,12 +880,54 @@ function recipeText(r, k) {
     r.link ? '\nSource: ' + r.link : ''].join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 async function share(r, k) {
+  const how = await choose('Share recipe',
+    'As text is easy to read in any chat or email. As JSON is a recipe file the other person can import into Recipe Keeper (your notes, favorite and cooking history are left out).',
+    [['text', 'As text', 'btn'], ['json', 'As JSON'], ['cancel', 'Cancel']]);
+  if (how === 'text') return shareText(r, k);
+  if (how === 'json') return shareJson([r]);
+}
+async function shareText(r, k) {
   const text = recipeText(r, k);
   if (navigator.share) {
     try { await navigator.share({ title: r.title, text }); return; }
     catch (e) { if (e && e.name === 'AbortError') return; }
   }
   toast(await copyText(text) ? 'Recipe copied, paste it anywhere' : 'Could not share');
+}
+/* Shares one importable file with "share copies" of the recipes (no notes, favorite or history).
+   Devices that cannot share a file get a save dialog instead. */
+async function shareJson(list) {
+  const one = list.length === 1;
+  const name = one ? safeName(list[0].title) + '.json' : 'Recipes (' + list.length + ') ' + today() + '.json';
+  const label = one ? list[0].title : plural(list.length, 'recipe', 'recipes');
+  if (!one) toast('Preparing ' + label + '...');
+  let obj, file;
+  try {
+    const out = [];
+    for (const r of list) out.push(await exportRecipe(r, true));
+    obj = pack(out);
+    const text = JSON.stringify(obj);
+    if (text.length > LIMITS.file) { toast('That is too much to share in one file. Select fewer recipes, or ones with fewer photos.'); return; }
+    file = new File([text], name, { type: 'application/json' });
+  } catch (e) { toast('Could not prepare the recipe file'); return; }
+  const r = { title: label };
+  const saveIt = msg => fileDialog('Share as JSON', msg, [{ label: 'Prepare file', save: 'Save recipe file', make: async () => ({ name, obj }) }]);
+  let canFile = false;
+  try { canFile = !!(navigator.share && navigator.canShare && navigator.canShare({ files: [file] })); } catch (e) {}
+  if (!canFile) return saveIt('This device cannot share files from here. Save the recipe file, then send it from your files or email app.');
+  const send = async () => {
+    try { await navigator.share({ files: [file], title: r.title }); return true; }
+    catch (e) { return e && e.name === 'AbortError' ? true : e && e.name === 'NotAllowedError' ? 'retry' : false; }
+  };
+  let res = await send();
+  // Reading photos can take long enough for the browser to drop the tap, so ask for one more tap.
+  if (res === 'retry') {
+    const again = await choose('Recipe file ready', 'Tap Share to send it.', [['share', 'Share', 'btn'], ['save', 'Save instead'], ['cancel', 'Cancel']]);
+    if (again === 'share') res = await send();
+    else if (again === 'save') res = false;
+    else return;
+  }
+  if (res !== true) saveIt('Sharing did not work here. Save the recipe file, then send it from your files or email app.');
 }
 
 /* ---------- step timers ---------- */
@@ -870,7 +1003,7 @@ function alarm(T) {
 /* ---------- export ---------- */
 const FORMAT = 'recipe-keeper', FORMAT_VERSION = 1;
 const pack = (list, extra) => ({ format: FORMAT, version: FORMAT_VERSION, exportedAt: new Date().toISOString(), ...(extra || {}), recipes: list });
-/* shareCopy leaves out personal fields (notes, rating, favorite, history) and gets a fresh id. */
+/* shareCopy leaves out personal fields (notes, favorite, history) and gets a fresh id. */
 async function exportRecipe(r, shareCopy) {
   const images = [];
   for (const id of r.images) {
@@ -878,7 +1011,7 @@ async function exportRecipe(r, shareCopy) {
     try { const p = await getPhoto(id); if (p && p.blob instanceof Blob) images.push(await blobToB64(p.blob)); } catch (e) {}
   }
   const out = { ...r, images };
-  if (shareCopy) Object.assign(out, { id: uid(), notes: '', favorite: false, rating: 0, lastCooked: '', addedAt: 0, updatedAt: 0 });
+  if (shareCopy) Object.assign(out, { id: uid(), notes: '', favorite: false, lastCooked: '', addedAt: 0, updatedAt: 0 });
   return out;
 }
 /* Splits the library into parts small enough to import again, using stored photo sizes. */
@@ -920,20 +1053,13 @@ async function exportAll() {
 /* An empty, hand-editable recipe file. "images" takes https image addresses. */
 function saveTemplate() {
   const blank = { title: '', text: '', categories: [], yield: '', prepTime: '', cookTime: '', totalTime: '',
-    ingredients: '', instructions: '', notes: '', nutrition: '', link: '', favorite: false, rating: 0, lastCooked: '', images: [] };
+    ingredients: '', instructions: '', notes: '', nutrition: '', link: '', favorite: false, lastCooked: '', images: [] };
   fileDialog('Empty recipe template',
     'Fill in the fields in a text editor, save the file, then tap New recipe to import it. A title is required. ' +
     'Put one ingredient or step per line, separated by \\n, and start a line with # for a section heading. ' +
     'For pictures, add image web addresses (https://...) to "images". To add several recipes in one file, copy the block inside "recipes".',
     [{ label: 'Prepare template', save: 'Save template', pretty: true,
       make: async () => ({ name: 'recipe-template.json', obj: { format: FORMAT, version: FORMAT_VERSION, recipes: [blank] } }) }]);
-}
-function exportOne(r) {
-  const name = safeName(r.title);
-  fileDialog('Export recipe', 'A full copy is for your own backups. A share copy is for giving to someone else: it leaves out your notes, rating, favorite and cooking history.', [
-    { label: 'Full copy', save: 'Save full copy', make: async () => ({ name: name + '.json', obj: pack([await exportRecipe(r, false)]) }) },
-    { label: 'Share copy', save: 'Save share copy', make: async () => ({ name: name + ' (share).json', obj: pack([await exportRecipe(r, true)]) }) }
-  ]);
 }
 
 /* ---------- single recipe ---------- */
@@ -994,23 +1120,15 @@ function viewRecipe() {
     r.categories.length ? h('div', { class: 'tags no-print' }, r.categories.map(c => h('button', { class: 'chip',
       onclick: () => goHome(() => { S.cat = c; S.limit = LIMITS.page; render(); scrollTo(0, 0); }) }, c))) : null,
     stats.length ? h('div', { class: 'stats' }, stats.map(([l, v]) => h('div', {}, h('b', {}, v), h('span', {}, l)))) : null,
-    h('div', { class: 'row no-print' },
-      h('div', { class: 'rate', role: 'group', 'aria-label': 'Your rating' }, [1, 2, 3, 4, 5].map(n =>
-        h('button', { class: 'rstar', 'aria-label': n + (n > 1 ? ' stars' : ' star'), 'aria-pressed': r.rating === n ? 'true' : 'false',
-          onclick: () => patchAndRender(r, { rating: r.rating === n ? 0 : n }) }, r.rating >= n ? '★' : '☆'))),
-      h('button', { class: 'btn ghost sm', onclick: () => patchAndRender(r, { lastCooked: isToday ? '' : today() }, isToday ? '' : 'Marked as cooked today') },
-        isToday ? '✓ Cooked today' : 'I cooked this'),
-      r.lastCooked && !isToday ? h('span', { class: 'meta' }, 'Last cooked ' + fmtDate(r.lastCooked)) : null),
     h('div', { class: 'quick no-print' },
       h('button', { class: 'btn ghost sm', onclick: () => share(r, k) }, 'Share'),
-      h('button', { class: 'btn ghost sm', onclick: () => window.print() }, 'Print'),
-      h('button', { class: 'btn ghost sm', onclick: () => duplicate(r) }, 'Duplicate')),
+      r.lastCooked ? h('span', { class: 'meta' }, isToday ? 'Cooked today' : 'Last cooked ' + fmtDate(r.lastCooked)) : null),
     ing.length ? [
       h('div', { class: 'top sec' }, h('h2', {}, 'Ingredients'),
         h('button', { class: 'btn ghost sm no-print', onclick: async () => toast(await copyText(fmtIngredients(r, k)) ? 'Ingredients copied' : 'Could not copy') }, 'Copy list')),
       canScale ? h('div', { class: 'scale', role: 'group', 'aria-label': 'Scale servings' },
         h('span', { class: 'meta' }, 'Scale'),
-        [[0.5, '½×'], [1, '1×'], [2, '2×'], [3, '3×']].map(([v, l]) =>
+        [[0.5, '½×'], [1, '1×'], [1.5, '1.5×'], [2, '2×'], [3, '3×']].map(([v, l]) =>
           h('button', { class: 'chip' + (k === v ? ' on' : ''), 'aria-pressed': k === v ? 'true' : 'false', onclick: () => { S.scale = v; render(); } }, l))) : null,
       ing] : null,
     steps.length ? [h('h2', {}, 'Instructions'), steps,
@@ -1021,8 +1139,11 @@ function viewRecipe() {
     r.link ? h('h2', {}, 'Source') : null,
     r.link ? h('p', {}, /^https?:\/\//i.test(r.link) ? h('a', { href: r.link, target: '_blank', rel: 'noopener noreferrer' }, r.link) : r.link) : null,
     h('div', { class: 'actions mt no-print' },
-      h('button', { class: 'btn', onclick: () => openForm(r.id) }, 'Edit'),
-      h('button', { class: 'btn ghost', onclick: () => exportOne(r) }, 'Export'))
+      h('button', { class: 'btn' + (isToday ? ' ghost' : ''), onclick: () => patchAndRender(r, { lastCooked: isToday ? '' : today() }, isToday ? '' : 'Marked as cooked today') },
+        isToday ? '✓ Cooked today (tap to undo)' : 'I cooked this')),
+    h('div', { class: 'actions no-print' },
+      h('button', { class: 'btn ghost', onclick: () => openForm(r.id) }, 'Edit'),
+      h('button', { class: 'btn ghost', onclick: () => duplicate(r) }, 'Duplicate'))
   ];
 }
 
@@ -1304,5 +1425,6 @@ applyTheme(curTheme());
       }
     } catch (e) {}
     navigator.serviceWorker.register(swUrl).catch(() => {});
+    navigator.serviceWorker.ready.then(() => setTimeout(() => checkVersion(0), 3000)).catch(() => {});
   }
 })();

@@ -41,6 +41,22 @@ self.addEventListener('install', e => {
 self.addEventListener('activate', e => {
   e.waitUntil(self.clients.claim());
 });
+/* The page asks which app version is published (it cannot fetch itself). Replies only with the version string. */
+self.addEventListener('message', e => {
+  const port = e.ports && e.ports[0];
+  if (!port || !e.data || e.data.type !== 'rk-version') return;
+  e.waitUntil((async () => {
+    let version = null;
+    try {
+      const r = await fetch(new URL('app.js', SCOPE).href, { cache: 'no-store' });
+      if (r.ok) {
+        const m = (await r.text()).match(/^const APP_VERSION = '([\w.:-]{1,40})';/m);
+        if (m) version = m[1];
+      }
+    } catch (err) {}
+    port.postMessage({ version });
+  })());
+});
 self.addEventListener('fetch', e => {
   const req = e.request;
   if (req.method !== 'GET') return;

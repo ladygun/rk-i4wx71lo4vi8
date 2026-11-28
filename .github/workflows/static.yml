@@ -33,6 +33,12 @@ jobs:
         uses: actions/checkout@v4
       - name: Setup Pages
         uses: actions/configure-pages@v5
+      - name: Stamp app version
+        # The app compares this with the published app.js to tell users an update is available.
+        run: |
+          v="$(date -u +%Y.%m.%d-%H%M)"
+          sed -i "s/^const APP_VERSION = 'dev';$/const APP_VERSION = '$v';/" app.js
+          grep -q "^const APP_VERSION = '$v';$" app.js
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
