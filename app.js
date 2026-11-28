@@ -158,19 +158,33 @@ async function copyText(t) {
   return ok;
 }
 
-/* ---------- screen wake lock (keeps the phone awake while cooking) ---------- */
+/* ---------- screen wake lock (keeps the phone awake while viewing or editing a recipe) ---------- */
 let wl = null, wlBusy = false;
+const awakeOn = () => pref('rk-awake') !== 'off';
+const shouldAwake = () => awakeOn() && !!(S.id || S.form) && document.visibilityState === 'visible';
 async function keepAwake() {
-  if (wl || wlBusy || !('wakeLock' in navigator) || document.visibilityState !== 'visible') return;
+  if (!shouldAwake()) { releaseAwake(); return; }
+  if (wl || wlBusy || !('wakeLock' in navigator)) return;
   wlBusy = true;
   try { wl = await navigator.wakeLock.request('screen'); wl.addEventListener('release', () => { wl = null; }); }
   catch (e) { wl = null; }
   wlBusy = false;
-  if (!S.id) releaseAwake();
+  if (!shouldAwake()) releaseAwake();
+}
+function awakeBtn() {
+  const on = awakeOn();
+  return h('button', { class: 'chip awake no-print' + (on ? ' on' : ''), 'aria-pressed': on ? 'true' : 'false',
+    title: on ? 'Screen stays on while a recipe is open. Tap to let it sleep.' : 'Tap to keep the screen on while a recipe is open.',
+    onclick: () => {
+      pref('rk-awake', on ? 'off' : null);
+      if (!on && !('wakeLock' in navigator)) toast('This browser cannot keep the screen on');
+      else toast(on ? 'Screen can sleep again' : 'Screen will stay on');
+      render();
+    } }, on ? '☀ Screen on' : 'Screen can sleep');
 }
 function releaseAwake() { if (wl) { wl.release().catch(() => {}); wl = null; } }
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible') { if (S.id) keepAwake(); tick(); }
+  if (document.visibilityState === 'visible') { keepAwake(); tick(); }
 });
 
 /* ---------- theme ---------- */
@@ -205,6 +219,7 @@ function render() {
   $('#app').replaceChildren(...[].concat(v).filter(Boolean));
   scrollTo(0, y);
   tick();
+  keepAwake();
 }
 
 /* ---------- times ---------- */
@@ -457,8 +472,8 @@ function viewRecipe() {
   return [
     h('div', { class: 'top no-print' },
       h('button', { class: 'link', onclick: back }, '← All recipes'),
-      h('button', { class: 'star', 'aria-label': r.favorite ? 'Remove from favorites' : 'Add to favorites', 'aria-pressed': r.favorite ? 'true' : 'false',
-        onclick: () => { r.favorite = !r.favorite; store(r); render(); } }, r.favorite ? '★' : '☆')),
+      h('div', { class: 'top-r' }, awakeBtn(), h('button', { class: 'star', 'aria-label': r.favorite ? 'Remove from favorites' : 'Add to favorites', 'aria-pressed': r.favorite ? 'true' : 'false',
+        onclick: () => { r.favorite = !r.favorite; store(r); render(); } }, r.favorite ? '★' : '☆'))),
     r.images.length ? h('div', { class: 'hero' }, ...r.images.map(b => h('img', { src: src(b), alt: '' }))) : null,
     h('h1', {}, r.title),
     r.text ? h('p', { class: 'lead' }, r.text) : null,
@@ -543,7 +558,7 @@ function viewForm() {
     toast('Recipe deleted', { label: 'Undo', fn: async () => { recipes.push(gone); await store(gone); render(); toast('Recipe restored'); } });
   };
   return [
-    h('h1', {}, r ? 'Edit recipe' : 'New recipe'),
+    h('div', { class: 'top' }, h('h1', {}, r ? 'Edit recipe' : 'New recipe'), awakeBtn()),
     fld('title', 'Title', 0, '', 'e.g. Chili con carne'),
     fld('text', 'Description', 2),
     fld('categories', 'Categories', 0, 'Separate with commas.'),

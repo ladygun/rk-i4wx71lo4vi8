@@ -67,6 +67,8 @@ label{display:block;font-weight:650;margin:18px 0 6px}
 .actions .btn{flex:1}
 .top{display:flex;align-items:center;justify-content:space-between;gap:12px}
 .link{font:inherit;background:none;border:0;color:var(--accent);font-weight:650;padding:8px 0;min-height:44px}
+.top-r{display:flex;align-items:center;gap:4px}
+.awake{font-size:14px;min-height:36px;padding:5px 12px}
 .star{font-size:28px;background:none;border:0;color:var(--accent);min-width:44px;min-height:44px}
 .tools{display:flex;gap:8px;align-items:center;margin:0 0 12px}
 
