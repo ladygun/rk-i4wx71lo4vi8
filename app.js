@@ -1,32 +1,56 @@
 'use strict';
 /* Recipe Keeper
-   Recipe fields: id, title, text, images[base64], categories[], yield, prepTime, cookTime, totalTime,
+   Recipe fields: id, title, text, images[photo ids], categories[], yield, prepTime, cookTime, totalTime,
    ingredients, instructions, notes, nutrition, link, favorite, rating (0-5), lastCooked (YYYY-MM-DD),
-   addedAt (ms timestamp).
-   Export file format: { format: "recipe-keeper", version: 1, exportedAt, recipes: [...] }.
+   addedAt, updatedAt (ms timestamps). Photos live in their own store as JPEG Blobs, loaded only when shown.
+   Export file format: { format: "recipe-keeper", version: 1, exportedAt, part?, parts?, recipes: [...] },
+   where each exported recipe carries its photos as base64 JPEG strings in "images".
+   Large backups are split into parts; every part is a normal, importable file.
    Untagged files (plain recipe or array, e.g. backups from the first version) import only after a warning.
    Lines starting with "#" in ingredients, instructions and notes are section headings. */
 
+const MB = 1024 * 1024;
 const LIMITS = {
-  file: 50 * 1024 * 1024,       // max size of one imported file
-  recipes: 5000,                // max recipes in one imported file
-  images: 12,                   // max photos per recipe
-  pixels: 60e6,                 // max photo resolution accepted for decoding
-  field: 200000                 // max characters per text field
+  file: 100 * MB,         // max size of a tagged Recipe Keeper file (export parts stay well under this)
+  untagged: 50 * MB,      // max size of an untagged file
+  part: 40 * MB,          // target size of one backup part
+  files: 200,             // max files per import (backups can come in many parts)
+  recipes: 5000,          // max recipes per file
+  images: 12,             // max photos per recipe
+  importImages: 3000,     // max photos per import
+  importBytes: 600 * MB,  // max photo bytes stored per import
+  photoB64: 20 * MB,      // max base64 length of one imported photo
+  photoBytes: 3 * MB,     // max stored size of one photo
+  pixels: 25e6,           // max photo resolution accepted for decoding
+  edge: 1400,             // photos are stored at most this many pixels wide or tall
+  field: 200000,          // max characters per text field
+  timerLine: 300,         // steps longer than this are not scanned for timers
+  chips: 40,              // category chips shown before "more"
+  page: 300               // recipe tiles shown before "show more"
 };
+const FRAMED = (() => { try { return window.top !== window.self; } catch (e) { return true; } })();
+const SORT_KEYS = ['az', 'new', 'quick', 'rating', 'cooked'];
+const THEME_KEYS = ['auto', 'light', 'dark'];
 
 let idb = null, recipes = [];
-const S = { id: null, form: null, q: '', cat: '', sort: pref('rk-sort') || 'az', scale: 1 };
-const done = {};
+const S = {
+  id: null, form: null, q: '', cat: '', scale: 1, allCats: false, limit: LIMITS.page, select: null,
+  sort: SORT_KEYS.includes(pref('rk-sort')) ? pref('rk-sort') : 'az', fatal: '', persisted: null
+};
+const done = new Map();
 const $ = s => document.querySelector(s);
-const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-const str = x => x == null ? '' : String(x);
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+const pid = () => 'p' + uid();
+const str = x => typeof x === 'string' ? x : (typeof x === 'number' && Number.isFinite(x)) ? String(x) : '';
+const toNum = x => typeof x === 'number' ? x : (typeof x === 'string' && x.trim()) ? Number(x) : NaN;
 const clip = (x, n = LIMITS.field) => str(x).slice(0, n);
 const B64 = /^[A-Za-z0-9+/]+={0,2}$/;
-const src = b => 'data:image/' + (b.startsWith('iVBOR') ? 'png' : 'jpeg') + ';base64,' + b;
+const PID = /^p[a-z0-9]{6,40}$/;
 const pad = n => String(n).padStart(2, '0');
 const today = () => { const d = new Date(); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); };
 const fmtDate = iso => new Date(iso + 'T00:00:00').toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+const byId = id => recipes.find(r => r.id === id);
+const plural = (n, one, many) => n + ' ' + (n === 1 ? one : many);
 
 function pref(k, v) {
   try {
@@ -36,76 +60,353 @@ function pref(k, v) {
   return null;
 }
 
-/* Only known fields survive, every field is type-checked and size-capped. */
-function norm(r) {
-  r = r && typeof r === 'object' ? r : {};
-  const rating = Number(r.rating), added = Number(r.addedAt);
+/* Only known fields survive, every field is type-checked and size-capped.
+   stored = true keeps photo ids (records from this device); imports get photos separately. */
+function norm(r, stored) {
+  if (!r || typeof r !== 'object' || Array.isArray(r)) throw new Error('not a recipe');
+  const rating = toNum(r.rating), added = toNum(r.addedAt), updated = toNum(r.updatedAt);
+  const imgs = Array.isArray(r.images) ? r.images.slice(0, 50) : [];
   return {
     id: clip(r.id, 100).trim() || uid(),
     title: clip(r.title, 300).trim() || 'Untitled',
     text: clip(r.text),
-    images: (Array.isArray(r.images) ? r.images : [])
-      .filter(x => typeof x === 'string').map(x => x.replace(/\s+/g, ''))
-      .filter(x => x.length > 16 && B64.test(x)).slice(0, LIMITS.images),
-    categories: [...new Set((Array.isArray(r.categories) ? r.categories : [])
-      .map(c => clip(c, 60).trim()).filter(Boolean))].slice(0, 30),
+    images: stored ? imgs.filter(x => typeof x === 'string' && PID.test(x)).slice(0, LIMITS.images) : [],
+    categories: [...new Set((Array.isArray(r.categories) ? r.categories.slice(0, 100) : [])
+      .map(c => clip(c, 60).replace(/,/g, ' ').replace(/\s+/g, ' ').trim()).filter(Boolean))].slice(0, 30),
     yield: clip(r.yield, 100), prepTime: clip(r.prepTime, 100), cookTime: clip(r.cookTime, 100), totalTime: clip(r.totalTime, 100),
     ingredients: clip(r.ingredients), instructions: clip(r.instructions), notes: clip(r.notes), nutrition: clip(r.nutrition),
     link: clip(r.link, 2000).trim(),
-    favorite: !!r.favorite,
+    favorite: r.favorite === true,
     rating: Number.isFinite(rating) ? Math.max(0, Math.min(5, Math.round(rating))) : 0,
     lastCooked: /^\d{4}-\d{2}-\d{2}$/.test(str(r.lastCooked)) ? str(r.lastCooked) : '',
-    addedAt: Number.isFinite(added) && added > 0 ? added : 0
+    addedAt: Number.isFinite(added) && added > 0 ? added : 0,
+    updatedAt: Number.isFinite(updated) && updated > 0 ? updated : 0
   };
 }
-
-/* ---------- storage (IndexedDB, roomy enough for photos) ---------- */
-const openDb = () => new Promise((res, rej) => {
-  const q = indexedDB.open('recipe-keeper', 1);
-  q.onupgradeneeded = () => q.result.createObjectStore('r', { keyPath: 'id' });
-  q.onsuccess = () => res(q.result);
-  q.onerror = () => rej(q.error);
-});
-const tx = (mode, f) => new Promise((res, rej) => {
-  const t = idb.transaction('r', mode), q = f(t.objectStore('r'));
-  t.oncomplete = () => res(q && q.result);
-  t.onerror = t.onabort = () => rej(t.error);
-});
-async function store(r) {
-  try { await tx('readwrite', s => s.put(r)); return true; }
-  catch (e) { toast('Could not save. Browser storage is blocked or full.'); return false; }
+/* Base64 photos inside an imported recipe, validated and size-capped. */
+function rawImages(r) {
+  return (Array.isArray(r.images) ? r.images.slice(0, LIMITS.images) : [])
+    .filter(x => typeof x === 'string' && x.length > 16 && x.length <= LIMITS.photoB64)
+    .map(x => x.replace(/\s+/g, '')).filter(x => B64.test(x));
 }
-async function unstore(id) { try { await tx('readwrite', s => s.delete(id)); } catch (e) {} }
+function setInMemory(rec) {
+  const i = recipes.findIndex(x => x.id === rec.id);
+  if (i >= 0) recipes[i] = rec; else recipes.push(rec);
+}
 
-/* ---------- helpers ---------- */
-function h(tag, attrs = {}, ...kids) {
+/* ---------- storage (IndexedDB: "r" = recipes, "p" = photos) ---------- */
+function openDb() {
+  return new Promise((res, rej) => {
+    const q = indexedDB.open('recipe-keeper', 2);
+    q.onupgradeneeded = e => {
+      const db = q.result, t = q.transaction;
+      if (e.oldVersion < 1) db.createObjectStore('r', { keyPath: 'id' });
+      if (e.oldVersion < 2) {
+        const ps = db.createObjectStore('p', { keyPath: 'id' });
+        if (e.oldVersion >= 1) {
+          // Move photos out of the recipe records (version 1 kept them inline as base64).
+          t.objectStore('r').openCursor().onsuccess = ev => {
+            const c = ev.target.result;
+            if (!c) return;
+            const rec = c.value, ids = [];
+            for (const b of (Array.isArray(rec.images) ? rec.images : []).slice(0, LIMITS.images)) {
+              try {
+                if (typeof b !== 'string' || b.length > LIMITS.photoB64 || !B64.test(b)) continue;
+                const bytes = b64ToBytes(b), id = pid();
+                ps.put({ id, blob: new Blob([bytes], { type: sniff(bytes) }) });
+                ids.push(id);
+              } catch (err) {}
+            }
+            rec.images = ids;
+            c.update(rec);
+            c.continue();
+          };
+        }
+      }
+    };
+    q.onsuccess = () => {
+      const db = q.result;
+      db.onversionchange = () => { db.close(); idb = null; toast('Recipe Keeper was updated in another tab. Reload this one.'); };
+      res(db);
+    };
+    q.onerror = () => rej(q.error);
+    q.onblocked = () => toast('Close other Recipe Keeper tabs to finish updating');
+  });
+}
+function tx(stores, mode, f) {
+  return new Promise((res, rej) => {
+    if (!idb) { rej(new Error('storage not available')); return; }
+    let t, q;
+    try { t = idb.transaction(stores, mode); q = f(t); } catch (e) { try { t && t.abort(); } catch (_) {} rej(e); return; }
+    t.oncomplete = () => res(q && typeof q === 'object' && 'readyState' in q ? q.result : q);
+    t.onerror = t.onabort = () => rej(t.error || new Error('aborted'));
+  });
+}
+const getAll = store => tx([store], 'readonly', t => t.objectStore(store).getAll());
+const getPhoto = id => tx(['p'], 'readonly', t => t.objectStore('p').get(id));
+async function putRecipes(list, newPhotos = [], dropPhotos = []) {
+  try {
+    await tx(['r', 'p'], 'readwrite', t => {
+      const ps = t.objectStore('p'), rs = t.objectStore('r');
+      for (const p of newPhotos) ps.put(p);
+      for (const id of dropPhotos) ps.delete(id);
+      for (const r of list) rs.put(r);
+    });
+  } catch (e) { toast('Could not save. Storage is blocked or full.'); return false; }
+  dropPhotos.forEach(forgetURL);
+  changed();
+  return true;
+}
+const putRecipe = (rec, newPhotos, dropPhotos) => putRecipes([rec], newPhotos, dropPhotos);
+/* Reads the current stored record, so a stale screen can never resurrect a deleted recipe. */
+async function patchRecipe(id, patch) {
+  let out = null;
+  try {
+    await tx(['r'], 'readwrite', t => {
+      const s = t.objectStore('r'), g = s.get(id);
+      g.onsuccess = () => { if (g.result) { out = { ...g.result, ...patch, updatedAt: Date.now() }; s.put(out); } };
+    });
+  } catch (e) { toast('Could not save. Storage is blocked or full.'); return null; }
+  if (!out) { toast('This recipe was deleted in another window'); await reload(); return null; }
+  out = norm(out, true);
+  setInMemory(out); changed();
+  return out;
+}
+async function removeRecipes(ids) {
+  try { await tx(['r'], 'readwrite', t => { const s = t.objectStore('r'); for (const id of ids) s.delete(id); }); }
+  catch (e) { toast('Could not delete. Storage is blocked.'); return false; }
+  const gone = new Set(ids);
+  recipes = recipes.filter(r => !gone.has(r.id));
+  changed();
+  return true;
+}
+/* Photos of deleted or replaced recipes are kept a little while so Undo can bring them back. */
+const kept = new Map();
+function protect(ids) {
+  for (const id of ids) kept.set(id, (kept.get(id) || 0) + 1);
+  setTimeout(() => {
+    for (const id of ids) { const n = kept.get(id) - 1; if (n > 0) kept.set(id, n); else kept.delete(id); }
+    sweep();
+  }, 12000);
+}
+/* Deletes photos no recipe uses any more. Runs inside one transaction so other tabs can't race it. */
+async function sweep() {
+  try {
+    await tx(['r', 'p'], 'readwrite', t => {
+      const rq = t.objectStore('r').getAll();
+      rq.onsuccess = () => {
+        const used = new Set();
+        for (const r of rq.result) for (const id of (Array.isArray(r.images) ? r.images : [])) used.add(id);
+        const kq = t.objectStore('p').getAllKeys();
+        kq.onsuccess = () => {
+          for (const k of kq.result) if (!used.has(k) && !kept.has(k)) { t.objectStore('p').delete(k); forgetURL(k); }
+        };
+      };
+    });
+  } catch (e) {}
+}
+async function restoreRecipes(list) {
+  if (!(await putRecipes(list))) return;
+  list.forEach(setInMemory);
+  render();
+  toast(list.length === 1 ? 'Recipe restored' : plural(list.length, 'recipe', 'recipes') + ' restored');
+}
+async function loadAll() {
+  const rows = await getAll('r'), out = [];
+  for (const x of rows) { try { out.push(norm(x, true)); } catch (e) {} }
+  return out;
+}
+async function reload() {
+  try { recipes = await loadAll(); } catch (e) { return; }
+  if (!S.form) render();
+}
+
+/* Other open tabs refresh when this one changes something. */
+let bc = null;
+try { bc = new BroadcastChannel('rk|' + location.pathname); bc.onmessage = () => reload(); } catch (e) {}
+function changed() { try { if (bc) bc.postMessage(1); } catch (e) {} }
+
+/* ---------- photos ---------- */
+const urls = new Map();
+function forgetURL(id) { const u = urls.get(id); if (u) { URL.revokeObjectURL(u); urls.delete(id); } }
+async function photoURL(id) {
+  if (urls.has(id)) return urls.get(id);
+  const p = await getPhoto(id);
+  if (!p || !(p.blob instanceof Blob)) return null;
+  if (!urls.has(id)) urls.set(id, URL.createObjectURL(p.blob));
+  return urls.get(id);
+}
+function photoImg(id) {
+  const img = h('img', { alt: '' });
+  photoURL(id).then(u => { if (u) img.src = u; }, () => {});
+  return img;
+}
+function sniff(a) {
+  return a[0] === 0x89 && a[1] === 0x50 ? 'image/png' : a[0] === 0xFF && a[1] === 0xD8 ? 'image/jpeg'
+    : a[0] === 0x47 && a[1] === 0x49 ? 'image/gif' : a[8] === 0x57 && a[9] === 0x45 ? 'image/webp' : '';
+}
+function b64ToBytes(b) {
+  const bin = atob(b), a = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i);
+  return a;
+}
+function blobToB64(blob) {
+  return new Promise((res, rej) => {
+    const fr = new FileReader();
+    fr.onload = () => res(String(fr.result).split(',')[1] || '');
+    fr.onerror = () => rej(fr.error);
+    fr.readAsDataURL(blob);
+  });
+}
+/* Walks JPEG headers: size, and whether it carries metadata (EXIF, XMP, comments...). */
+function jpegInfo(a) {
+  if (a[0] !== 0xFF || a[1] !== 0xD8) return null;
+  let i = 2, clean = true, complete = false, w = 0, ht = 0;
+  while (i + 4 <= a.length) {
+    if (a[i] !== 0xFF) return { clean: false, w, h: ht };
+    const m = a[i + 1];
+    if (m === 0xFF) { i++; continue; }
+    if (m === 0x01 || (m >= 0xD0 && m <= 0xD8)) { i += 2; continue; }
+    if (m === 0xDA || m === 0xD9) { complete = true; break; }
+    const len = (a[i + 2] << 8) | a[i + 3];
+    if (len < 2) return { clean: false, w, h: ht };
+    // Allowed: APP0 (JFIF), APP14 (Adobe) and APP2 only when it is an ICC colour profile. Anything else may hold metadata.
+    const icc = m === 0xE2 && i + 16 <= a.length && String.fromCharCode(...a.subarray(i + 4, i + 15)) === 'ICC_PROFILE';
+    if ((m >= 0xE1 && m <= 0xEF && m !== 0xEE && !icc) || m === 0xFE) clean = false;
+    if (m >= 0xC0 && m <= 0xCF && m !== 0xC4 && m !== 0xC8 && m !== 0xCC && i + 9 <= a.length) {
+      ht = (a[i + 5] << 8) | a[i + 6]; w = (a[i + 7] << 8) | a[i + 8];
+    }
+    i += 2 + len;
+  }
+  return { clean: clean && complete, w, h: ht };
+}
+function pngDims(a) {
+  if (a.length < 24 || a[0] !== 0x89 || a[1] !== 0x50 || a[2] !== 0x4E || a[3] !== 0x47) return null;
+  const dv = new DataView(a.buffer, a.byteOffset, a.byteLength);
+  return { w: dv.getUint32(16), h: dv.getUint32(20) };
+}
+/* Every photo goes through here. Clean, small JPEGs are kept as they are (no quality loss on restore);
+   anything else is decoded and re-encoded through a canvas, which strips EXIF/GPS metadata. */
+async function toPhoto(input) {
+  const isBlob = input instanceof Blob;
+  const head = isBlob ? new Uint8Array(await input.slice(0, 512 * 1024).arrayBuffer()) : input.subarray(0, 512 * 1024);
+  const blob = isBlob ? input : new Blob([input], { type: sniff(input) });
+  const j = jpegInfo(head), dims = (j && j.w) ? j : pngDims(head);
+  if (dims && dims.w * dims.h > LIMITS.pixels) throw new Error('photo resolution too high');
+  if (j && j.clean && j.w && Math.max(j.w, j.h) <= LIMITS.edge && blob.size <= LIMITS.photoBytes) {
+    return blob.type === 'image/jpeg' ? blob : new Blob([blob], { type: 'image/jpeg' });
+  }
+  let out = await reencode(blob, 0.82);
+  if (out.size > LIMITS.photoBytes) out = await reencode(blob, 0.6);
+  if (out.size > LIMITS.photoBytes) throw new Error('photo too large');
+  return out;
+}
+function reencode(blob, quality) {
+  return new Promise((res, rej) => {
+    const img = new Image(), u = URL.createObjectURL(blob);
+    const fail = err => { URL.revokeObjectURL(u); rej(err); };
+    img.onload = () => {
+      const w = img.naturalWidth, ht = img.naturalHeight;
+      if (!w || !ht || w * ht > LIMITS.pixels) { fail(new Error('bad size')); return; }
+      try {
+        const k = Math.min(1, LIMITS.edge / Math.max(w, ht)), c = document.createElement('canvas');
+        c.width = Math.max(1, Math.round(w * k)); c.height = Math.max(1, Math.round(ht * k));
+        const g = c.getContext('2d');
+        g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+        g.drawImage(img, 0, 0, c.width, c.height);
+        URL.revokeObjectURL(u);
+        c.toBlob(b => b ? res(b) : rej(new Error('encode failed')), 'image/jpeg', quality);
+      } catch (e) { fail(e); }
+    };
+    img.onerror = () => fail(new Error('not an image'));
+    img.src = u;
+  });
+}
+/* Photos from older versions may still carry metadata or be oversized: clean them once. */
+async function cleanOldPhotos() {
+  if (pref('rk-photos-v2') === 'done') return;
+  try {
+    const keys = await tx(['p'], 'readonly', t => t.objectStore('p').getAllKeys());
+    for (const id of keys) {
+      try {
+        const p = await getPhoto(id);
+        if (!p || !(p.blob instanceof Blob)) continue;
+        const blob = await toPhoto(p.blob);
+        if (blob !== p.blob) { await tx(['p'], 'readwrite', t => t.objectStore('p').put({ id, blob })); forgetURL(id); }
+      } catch (e) {}
+    }
+    pref('rk-photos-v2', 'done');
+  } catch (e) {}
+}
+
+/* ---------- DOM helpers (children are appended in loops, never spread into a call) ---------- */
+function addKids(el, list) {
+  const f = document.createDocumentFragment();
+  const walk = a => { for (const c of a) { if (c == null || c === false) continue; if (Array.isArray(c)) walk(c); else f.append(c); } };
+  walk(list);
+  el.append(f);
+}
+function setKids(el, list) { el.textContent = ''; addKids(el, list); }
+function h(tag, attrs, ...kids) {
   const el = document.createElement(tag);
-  for (const k in attrs) {
+  if (attrs) for (const k of Object.keys(attrs)) {
     const v = attrs[k];
+    if (v == null || v === false) continue;
     if (k === 'class') el.className = v;
     else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
-    else if (k === 'selected' || k === 'hidden') el[k] = !!v;
-    else if (v !== false && v != null) el.setAttribute(k, v === true ? '' : v);
+    else if (k === 'selected' || k === 'hidden' || k === 'disabled') el[k] = true;
+    else el.setAttribute(k, v === true ? '' : v);
   }
-  for (const c of kids.flat()) if (c != null && c !== false) el.append(c);
+  addKids(el, kids);
   return el;
 }
 let tt;
 function toast(m, action) {
   const t = $('#toast');
-  t.replaceChildren(h('span', {}, m), ...(action ? [h('button', { class: 'toast-btn', onclick: () => { t.classList.remove('on'); action.fn(); } }, action.label)] : []));
+  setKids(t, [h('span', {}, m), action ? h('button', { class: 'toast-btn', onclick: () => { t.classList.remove('on'); action.fn(); } }, action.label) : null]);
   t.classList.toggle('has-action', !!action);
   t.classList.add('on');
-  clearTimeout(tt); tt = setTimeout(() => t.classList.remove('on'), action ? 6000 : 2800);
+  clearTimeout(tt); tt = setTimeout(() => t.classList.remove('on'), action ? 8000 : 3200);
 }
+/* The first option is focused by default, so put the safe choice first. */
 function choose(title, msg, opts) {
   return new Promise(res => {
     const d = h('dialog', { class: 'dlg' }, h('h2', {}, title), h('p', {}, msg),
-      h('div', { class: 'dlg-actions' }, ...opts.map(([v, label, cls]) =>
+      h('div', { class: 'dlg-actions' }, opts.map(([v, label, cls]) =>
         h('button', { class: 'btn ' + (cls || 'ghost'), onclick: () => d.close(v) }, label))));
     d.addEventListener('close', () => { res(d.returnValue || null); d.remove(); });
     document.body.append(d); d.showModal();
   });
+}
+/* A dialog where each file is prepared on tap, then saved with a real link tap (reliable on phones). */
+function fileDialog(title, msg, items, onAllSaved) {
+  const made = [], saved = new Set();
+  const d = h('dialog', { class: 'dlg' });
+  const rows = items.map((it, i) => {
+    const row = h('div', { class: 'dl-row' });
+    const prep = async () => {
+      setKids(row, [h('button', { class: 'btn ghost', disabled: true }, 'Preparing...')]);
+      try {
+        const { name, obj } = await it.make();
+        const url = URL.createObjectURL(new Blob([JSON.stringify(obj)], { type: 'application/json' }));
+        made.push(url);
+        const a = h('a', { class: 'btn', href: url, download: name, onclick: () => {
+          saved.add(i); a.textContent = '✓ ' + it.save + ' (tap to save again)';
+          if (onAllSaved && saved.size === items.length) onAllSaved();
+        } }, it.save);
+        setKids(row, [a]);
+      } catch (e) {
+        setKids(row, [h('p', { class: 'meta' }, 'Could not prepare this file.'), h('button', { class: 'btn ghost', onclick: prep }, 'Try again')]);
+      }
+    };
+    setKids(row, [h('button', { class: 'btn ghost', onclick: prep }, it.label)]);
+    if (items.length === 1) prep();
+    return row;
+  });
+  addKids(d, [h('h2', {}, title), h('p', {}, msg), h('div', { class: 'dlg-actions' }, rows,
+    h('button', { class: 'btn ghost', onclick: () => d.close() }, 'Close'))]);
+  d.addEventListener('close', () => { setTimeout(() => made.forEach(u => URL.revokeObjectURL(u)), 60000); d.remove(); });
+  document.body.append(d); d.showModal();
 }
 function blocks(s) {
   const out = []; let cur = null;
@@ -117,36 +418,7 @@ function blocks(s) {
   }
   return out;
 }
-function dl(name, obj) {
-  const a = h('a', { href: URL.createObjectURL(new Blob([JSON.stringify(obj)], { type: 'application/json' })), download: name });
-  document.body.append(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-}
-/* Re-encodes any photo through a canvas: resizes it and strips EXIF/GPS metadata. */
-function shrink(blob) {
-  return new Promise((res, rej) => {
-    const img = new Image(), u = URL.createObjectURL(blob);
-    img.onload = () => {
-      try {
-        const w = img.naturalWidth, ht = img.naturalHeight;
-        if (!w || !ht || w * ht > LIMITS.pixels) throw new Error('bad size');
-        const k = Math.min(1, 1400 / Math.max(w, ht)), c = document.createElement('canvas');
-        c.width = Math.round(w * k); c.height = Math.round(ht * k);
-        c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-        res(c.toDataURL('image/jpeg', 0.82).split(',')[1]);
-      } catch (e) { rej(e); } finally { URL.revokeObjectURL(u); }
-    };
-    img.onerror = () => { URL.revokeObjectURL(u); rej(new Error('not an image')); };
-    img.src = u;
-  });
-}
-function b64ToBlob(b) {
-  const bin = atob(b), a = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i);
-  const type = a[0] === 0x89 && a[1] === 0x50 ? 'image/png' : a[0] === 0xFF && a[1] === 0xD8 ? 'image/jpeg'
-    : a[0] === 0x47 && a[1] === 0x49 ? 'image/gif' : a[8] === 0x57 && a[9] === 0x45 ? 'image/webp' : '';
-  return new Blob([a], type ? { type } : {});
-}
+const safeName = t => (t.replace(/[\\/:*?"<>|\p{Cc}\p{Cf}]+/gu, '').replace(/\s+/g, ' ').trim().slice(0, 80) || 'recipe');
 async function copyText(t) {
   try { await navigator.clipboard.writeText(t); return true; } catch (e) {}
   const ta = h('textarea', { class: 'offscreen' }, t);
@@ -170,83 +442,143 @@ async function keepAwake() {
   wlBusy = false;
   if (!shouldAwake()) releaseAwake();
 }
-function awakeBtn() {
-  const on = awakeOn();
-  return h('button', { class: 'chip awake no-print' + (on ? ' on' : ''), 'aria-pressed': on ? 'true' : 'false',
-    title: on ? 'Screen stays on while a recipe is open. Tap to let it sleep.' : 'Tap to keep the screen on while a recipe is open.',
-    onclick: () => {
-      pref('rk-awake', on ? 'off' : null);
-      if (!on && !('wakeLock' in navigator)) toast('This browser cannot keep the screen on');
-      else toast(on ? 'Screen can sleep again' : 'Screen will stay on');
-      render();
-    } }, on ? '☀ Screen on' : 'Screen can sleep');
-}
 function releaseAwake() { if (wl) { wl.release().catch(() => {}); wl = null; } }
+function awakeBtn() {
+  const b = h('button', { type: 'button' });
+  const paint = () => {
+    const on = awakeOn();
+    b.className = 'chip awake no-print' + (on ? ' on' : '');
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    b.title = on ? 'Screen stays on while a recipe is open. Tap to let it sleep.' : 'Tap to keep the screen on while a recipe is open.';
+    b.textContent = on ? '☀ Screen on' : 'Screen can sleep';
+  };
+  b.addEventListener('click', () => {
+    const on = awakeOn();
+    pref('rk-awake', on ? 'off' : null);
+    if (!on && !('wakeLock' in navigator)) toast('This browser cannot keep the screen on');
+    else toast(on ? 'Screen can sleep again' : 'Screen will stay on');
+    paint(); keepAwake();
+  });
+  paint();
+  return b;
+}
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') { keepAwake(); tick(); }
 });
 
 /* ---------- theme ---------- */
-const THEMES = { auto: 'Auto', light: 'Light', dark: 'Dark' };
+const THEME_LABEL = { auto: 'Auto', light: 'Light', dark: 'Dark' };
+const curTheme = () => { const t = pref('rk-theme'); return THEME_KEYS.includes(t) ? t : 'auto'; };
 function applyTheme(t) {
   const root = document.documentElement;
   if (t === 'light' || t === 'dark') root.setAttribute('data-theme', t); else root.removeAttribute('data-theme');
   const b = $('#theme');
-  b.textContent = (t === 'dark' ? '☾ ' : t === 'light' ? '☀ ' : '') + THEMES[t || 'auto'];
-  b.setAttribute('aria-label', 'Theme: ' + THEMES[t || 'auto'] + '. Tap to change.');
+  b.textContent = (t === 'dark' ? '☾ ' : t === 'light' ? '☀ ' : '') + THEME_LABEL[t];
+  b.setAttribute('aria-label', 'Theme: ' + THEME_LABEL[t] + '. Tap to change.');
   const meta = document.querySelector('meta[name=theme-color]');
   if (meta) meta.setAttribute('content', getComputedStyle(root).getPropertyValue('--bg').trim() || '#FAF6EF');
 }
 $('#theme').addEventListener('click', () => {
-  const cur = pref('rk-theme') || 'auto', next = cur === 'auto' ? 'light' : cur === 'light' ? 'dark' : 'auto';
+  const cur = curTheme(), next = cur === 'auto' ? 'light' : cur === 'light' ? 'dark' : 'auto';
   pref('rk-theme', next === 'auto' ? null : next);
   applyTheme(next);
 });
-matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => applyTheme(pref('rk-theme') || 'auto'));
-$('#home').addEventListener('click', () => {
-  if (S.form && !confirm('Leave without saving?')) return;
-  S.form = null; S.id = null; releaseAwake(); render(); scrollTo(0, 0);
-});
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => applyTheme(curTheme()));
 
-/* ---------- navigation ---------- */
-function openRecipe(id) { S.id = id; S.scale = 1; done[id] = { i: new Set(), s: new Set() }; keepAwake(); render(); scrollTo(0, 0); }
-function back() { S.id = null; releaseAwake(); render(); scrollTo(0, 0); }
-function go(f) { f(); render(); scrollTo(0, 0); }
+/* ---------- navigation (every screen is a history entry, so the phone's back button works) ---------- */
+let after = null, skipDirty = false, formDirty = () => false;
+const depth = () => (history.state && history.state.rkd) || 0;
+function push(lvl) { try { history.pushState({ rk: lvl, rkd: depth() + 1 }, ''); } catch (e) {} }
+function openRecipe(id) { S.id = id; S.scale = 1; done.set(id, { i: new Set(), s: new Set() }); push(1); render(); scrollTo(0, 0); }
+function openForm(id) { S.form = { id }; push(2); render(); scrollTo(0, 0); }
+function goBack(fn, force) {
+  if (!depth()) { closeTo(0, fn, force); return; }
+  after = fn || null; skipDirty = !!force; history.back();
+}
+function goHome(fn, force) {
+  const n = depth();
+  if (!n) { closeTo(0, fn, force); return; }
+  after = fn || null; skipDirty = !!force; history.go(-n);
+}
+function closeTo(lvl, fn, force) {
+  if (S.form && lvl < 2) {
+    if (!force && formDirty() && !confirm('Discard your changes?')) return false;
+    S.form = null; formDirty = () => false;
+  }
+  if (lvl < 1) S.id = null;
+  if (fn) fn(); else { render(); scrollTo(0, 0); }
+  return true;
+}
+window.addEventListener('popstate', e => {
+  const lvl = (e.state && e.state.rk) || 0, fn = after, force = skipDirty;
+  after = null; skipDirty = false;
+  if (!closeTo(lvl, fn, force)) push(2);
+});
+window.addEventListener('beforeunload', e => { if (S.form && formDirty()) { e.preventDefault(); e.returnValue = ''; } });
+$('#home').addEventListener('click', () => { if (S.select) S.select = null; goHome(); });
+
 function render() {
   const y = scrollY;
-  const v = S.form ? viewForm() : S.id ? viewRecipe() : viewList();
-  $('#app').replaceChildren(...[].concat(v).filter(Boolean));
+  let v;
+  try {
+    v = FRAMED ? viewFramed() : S.fatal ? viewFatal() : S.form ? viewForm() : S.id ? viewRecipe() : viewList();
+  } catch (e) {
+    console.error(e);
+    v = viewCrash();
+  }
+  setKids($('#app'), [].concat(v));
   scrollTo(0, y);
   tick();
   keepAwake();
+}
+function viewFramed() {
+  return [h('h1', {}, 'Recipe Keeper'),
+    h('p', {}, 'For your safety, Recipe Keeper does not run inside other pages.'),
+    h('a', { class: 'btn', href: location.href, target: '_top', rel: 'noopener noreferrer' }, 'Open Recipe Keeper directly')];
+}
+function viewFatal() {
+  return [h('h1', {}, 'Your recipes could not be opened'), h('p', {}, S.fatal),
+    h('p', { class: 'meta' }, 'Nothing has been changed or deleted.'),
+    h('div', { class: 'actions' }, h('button', { class: 'btn', onclick: () => location.reload() }, 'Try again'))];
+}
+function viewCrash() {
+  return [h('h1', {}, 'Something went wrong showing this page'),
+    h('p', {}, 'Your recipes are safe. You can back them up, or go back to the full list.'),
+    h('div', { class: 'actions' },
+      h('button', { class: 'btn', onclick: exportAll }, 'Export all'),
+      h('button', { class: 'btn ghost', onclick: () => {
+        S.q = ''; S.cat = ''; S.allCats = false; S.select = null; S.limit = LIMITS.page;
+        formDirty = () => false; goHome(null, true);
+      } }, 'Back to list')),
+    h('button', { class: 'btn ghost', onclick: () => location.reload() }, 'Reload the app')];
 }
 
 /* ---------- times ---------- */
 const HOUR_U = /^(h|hr|hrs|hour|hours|ore|ora|oră)$/i;
 function minutesOf(s) {
   s = str(s);
-  const iso = s.match(/^P(?:T)?(?:(\d+)H)?(?:(\d+)M)?$/i);
+  const iso = s.match(/^P(?:T)?(?:(\d{1,4})H)?(?:(\d{1,4})M)?$/i);
   if (iso && (iso[1] || iso[2])) return (+iso[1] || 0) * 60 + (+iso[2] || 0);
   let t = 0, hit = false;
-  for (const m of s.matchAll(/(\d+(?:[.,]\d+)?)\s*(hours|hour|hrs|hr|h|ore|oră|ora|minutes|minute|minut|mins|min|m)(?!\p{L})/giu)) {
+  for (const m of s.matchAll(/(?<![\d.,])(\d{1,5}(?:[.,]\d{1,2})?)\s{0,3}(hours|hour|hrs|hr|h|ore|oră|ora|minutes|minute|minut|mins|min|m)(?!\p{L})/giu)) {
     hit = true;
     const v = parseFloat(m[1].replace(',', '.'));
     t += HOUR_U.test(m[2]) ? v * 60 : v;
   }
-  if (!hit && /^\s*\d+\s*$/.test(s)) return +s;
+  if (!hit && /^\s*\d{1,5}\s*$/.test(s)) return +s;
   return hit ? t : Infinity;
 }
 const timeOf = r => r.totalTime ? minutesOf(r.totalTime) : minutesOf(r.prepTime) + minutesOf(r.cookTime);
 
 /* ---------- recipe list ---------- */
 const byTitle = (a, b) => a.title.localeCompare(b.title);
-const SORTS = {
-  az: byTitle,
-  new: (a, b) => (b.addedAt - a.addedAt) || byTitle(a, b),
-  quick: (a, b) => (timeOf(a) - timeOf(b)) || byTitle(a, b),
-  rating: (a, b) => (b.rating - a.rating) || byTitle(a, b),
-  cooked: (a, b) => b.lastCooked.localeCompare(a.lastCooked) || byTitle(a, b)
-};
+const SORTS = new Map([
+  ['az', byTitle],
+  ['new', (a, b) => (b.addedAt - a.addedAt) || byTitle(a, b)],
+  ['quick', (a, b) => (timeOf(a) - timeOf(b)) || byTitle(a, b)],
+  ['rating', (a, b) => (b.rating - a.rating) || byTitle(a, b)],
+  ['cooked', (a, b) => b.lastCooked.localeCompare(a.lastCooked) || byTitle(a, b)]
+]);
 function filtered() {
   const q = S.q.trim().toLowerCase();
   return recipes.filter(r => (S.cat === '★' ? r.favorite : !S.cat || r.categories.includes(S.cat)) &&
@@ -257,47 +589,96 @@ function surprise() {
   if (!list.length) { toast(recipes.length ? 'Nothing matches the current filter' : 'Add a few recipes first'); return; }
   openRecipe(list[Math.floor(Math.random() * list.length)].id);
 }
+function backupInfo() {
+  const t = Number(pref('rk-last-backup'));
+  if (!Number.isFinite(t) || t <= 0) return { days: Infinity, text: 'No backup yet.' };
+  const days = Math.floor((Date.now() - t) / 86400000);
+  return { days, text: 'Last backup: ' + new Date(t).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) + '.' };
+}
 
 function viewList() {
   const grid = h('div', { class: 'grid' });
-  drawGrid(grid);
-  const cats = [...new Set(recipes.flatMap(r => r.categories))].sort((a, b) => a.localeCompare(b));
+  const more = h('div', {});
+  // Redraws from search/sort. A failure shows the recovery screen (never re-renders the list, which could loop).
+  const draw = () => { try { drawGrid(grid, more); } catch (e) { console.error(e); setKids($('#app'), viewCrash()); } };
+  drawGrid(grid, more);
+  const counts = new Map();
+  for (const r of recipes) for (const c of r.categories) counts.set(c, (counts.get(c) || 0) + 1);
+  let cats = [...counts.keys()].sort((a, b) => (counts.get(b) - counts.get(a)) || a.localeCompare(b));
+  const hidden = S.allCats ? 0 : Math.max(0, cats.length - LIMITS.chips);
+  if (hidden) { const top = cats.slice(0, LIMITS.chips); if (S.cat && S.cat !== '★' && !top.includes(S.cat)) top.push(S.cat); cats = top; }
+  if (S.allCats) cats.sort((a, b) => a.localeCompare(b));
   const chip = (label, val) => h('button', { class: 'chip' + (S.cat === val ? ' on' : ''), 'aria-pressed': S.cat === val ? 'true' : 'false',
-    onclick: () => { S.cat = S.cat === val ? '' : val; render(); } }, label);
+    onclick: () => { S.cat = S.cat === val ? '' : val; S.limit = LIMITS.page; render(); } }, label);
   const file = h('input', { type: 'file', accept: '.json,application/json', multiple: true, hidden: true,
-    onchange: e => { const f = [...e.target.files]; e.target.value = ''; importFiles(f); } });
-  const sort = h('select', { class: 'select', 'aria-label': 'Sort recipes', onchange: e => { S.sort = e.target.value; pref('rk-sort', S.sort); drawGrid(grid); } },
-    ...[['az', 'A to Z'], ['new', 'Recently added'], ['quick', 'Quickest first'], ['rating', 'Top rated'], ['cooked', 'Recently cooked']]
+    onchange: e => { const f = Array.from(e.target.files); e.target.value = ''; importFiles(f); } });
+  const sort = h('select', { class: 'select', 'aria-label': 'Sort recipes', onchange: e => {
+      if (SORT_KEYS.includes(e.target.value)) { S.sort = e.target.value; pref('rk-sort', S.sort); draw(); } } },
+    [['az', 'A to Z'], ['new', 'Recently added'], ['quick', 'Quickest first'], ['rating', 'Top rated'], ['cooked', 'Recently cooked']]
       .map(([v, l]) => h('option', { value: v, selected: S.sort === v }, l)));
+  const bk = backupInfo();
+  const remind = recipes.length && bk.days > 30;
+  const sel = S.select;
   return [
     h('div', { class: 'top' },
-      h('div', {}, h('h1', {}, 'Recipes'), h('p', { class: 'meta' }, recipes.length === 1 ? '1 recipe saved' : recipes.length + ' recipes saved')),
-      h('button', { class: 'btn', onclick: () => go(() => { S.form = { id: null }; }) }, '+ New recipe')),
+      h('div', {}, h('h1', {}, 'Recipes'), h('p', { class: 'meta' }, plural(recipes.length, 'recipe', 'recipes') + ' saved')),
+      sel ? null : h('button', { class: 'btn', onclick: () => openForm(null) }, '+ New recipe')),
+    remind && !sel ? h('div', { class: 'banner' },
+      h('span', {}, bk.days === Infinity ? 'You have no backup yet. Recipes live only on this device.' : 'Your last backup was ' + bk.days + ' days ago.'),
+      h('button', { class: 'btn sm', onclick: exportAll }, 'Back up')) : null,
     h('input', { type: 'search', placeholder: 'Search titles, ingredients, steps', value: S.q, 'aria-label': 'Search recipes',
-      oninput: e => { S.q = e.target.value; drawGrid(grid); } }),
-    recipes.length ? h('div', { class: 'tools' }, sort, h('button', { class: 'btn ghost sm', onclick: surprise }, '🎲 Surprise me')) : null,
-    h('div', { class: 'chips' }, recipes.some(r => r.favorite) ? chip('★ Favorites', '★') : null, ...cats.map(c => chip(c, c))),
-    grid,
+      oninput: e => { S.q = e.target.value; S.limit = LIMITS.page; draw(); } }),
+    recipes.length ? h('div', { class: 'tools' }, sort,
+      h('button', { class: 'btn ghost sm', onclick: surprise }, '🎲 Surprise me'),
+      h('button', { class: 'btn ghost sm', 'aria-pressed': sel ? 'true' : 'false', onclick: () => { S.select = sel ? null : new Set(); render(); } }, sel ? 'Cancel' : 'Select')) : null,
+    h('div', { class: 'chips' }, recipes.some(r => r.favorite) ? chip('★ Favorites', '★') : null, cats.map(c => chip(c, c)),
+      hidden ? h('button', { class: 'chip', onclick: () => { S.allCats = true; render(); } }, '+' + hidden + ' more') : null,
+      S.allCats && counts.size > LIMITS.chips ? h('button', { class: 'chip', onclick: () => { S.allCats = false; render(); } }, 'Fewer') : null),
+    grid, more,
+    sel ? h('div', { class: 'selbar' },
+      h('span', {}, plural(sel.size, 'recipe', 'recipes') + ' selected'),
+      h('button', { class: 'btn sm danger-fill', disabled: !sel.size, onclick: deleteSelected }, 'Delete'),
+      h('button', { class: 'btn ghost sm', onclick: () => { S.select = null; render(); } }, 'Cancel')) : null,
     h('h2', {}, 'Import and backup'),
     h('p', { class: 'meta' }, 'Import a Recipe Keeper backup or exported recipe (.json). Recipes are stored on this device only, so export a backup now and then.'),
+    h('p', { class: 'meta info' }, bk.text + (S.persisted === true ? ' Storage: kept permanently on this device.'
+      : S.persisted === false ? ' Storage: the browser may clear it if space runs low, so keep backups.' : '')),
     h('div', { class: 'actions' },
       h('button', { class: 'btn ghost', onclick: () => file.click() }, 'Import'),
-      h('button', { class: 'btn ghost', onclick: () => recipes.length ? dl('recipe-keeper-backup-' + today() + '.json', pack(recipes)) : toast('Nothing to export yet') }, 'Export all'),
+      h('button', { class: 'btn ghost', onclick: exportAll }, 'Export all'),
       file)
   ];
 }
 
-function drawGrid(el) {
-  const rs = filtered().sort(SORTS[S.sort] || byTitle);
-  el.replaceChildren(...(rs.length
-    ? rs.map(r => {
+function drawGrid(el, moreEl) {
+  const rs = filtered().sort(SORTS.get(S.sort) || byTitle);
+  const shown = rs.slice(0, S.limit), sel = S.select;
+  setKids(el, shown.length
+    ? shown.map(r => {
         const sub = [r.totalTime, r.rating ? '★ ' + r.rating : ''].filter(Boolean).join('  ·  ');
-        return h('button', { class: 'tile', onclick: () => openRecipe(r.id) },
-          r.images[0] ? h('img', { src: src(r.images[0]), alt: '', loading: 'lazy' }) : h('span', { class: 'ph', 'aria-hidden': 'true' }, r.title.charAt(0).toUpperCase()),
+        const on = sel && sel.has(r.id);
+        return h('button', { class: 'tile' + (on ? ' sel' : ''), 'aria-pressed': sel ? (on ? 'true' : 'false') : null,
+          onclick: () => {
+            if (!sel) { openRecipe(r.id); return; }
+            on ? sel.delete(r.id) : sel.add(r.id);
+            render();
+          } },
+          r.images[0] ? photoImg(r.images[0]) : h('span', { class: 'ph', 'aria-hidden': 'true' }, r.title.charAt(0).toUpperCase()),
           h('b', {}, r.title),
           sub ? h('small', {}, sub) : null);
       })
-    : [h('p', { class: 'empty' }, recipes.length ? 'No recipe matches.' : 'Your recipe box is empty. Tap New recipe or import a backup.')]));
+    : [h('p', { class: 'empty' }, recipes.length ? 'No recipe matches.' : 'Your recipe box is empty. Tap New recipe or import a backup.')]);
+  setKids(moreEl, rs.length > shown.length
+    ? [h('button', { class: 'btn ghost more', onclick: () => { S.limit += LIMITS.page; try { drawGrid(el, moreEl); } catch (e) { console.error(e); setKids($('#app'), viewCrash()); } } }, 'Show more (' + (rs.length - shown.length) + ' left)')]
+    : []);
+}
+async function deleteSelected() {
+  const ids = [...S.select], list = ids.map(byId).filter(Boolean);
+  if (!list.length) return;
+  if (!(await removeRecipes(ids))) return;
+  protect(list.flatMap(r => r.images));
+  S.select = null; render();
+  toast(plural(list.length, 'recipe', 'recipes') + ' deleted', { label: 'Undo', fn: () => restoreRecipes(list) });
 }
 
 /* ---------- serving scaler ---------- */
@@ -362,15 +743,17 @@ async function share(r, k) {
 }
 
 /* ---------- step timers ---------- */
-const TIMER_RE = /(\d+(?:[.,]\d+)?)(?:\s*(?:-|–|to|or|sau)\s*\d+(?:[.,]\d+)?)?\s*(hours|hour|hrs|hr|h|ore|oră|ora|minutes|minute|minut|mins|min|seconds|second|secunde|secs|sec)(?!\p{L})/giu;
+const TIMER_RE = /(?<![\d.,])(\d{1,4}(?:[.,]\d{1,2})?)(?:\s{0,3}(?:-|–|to|or|sau)\s{0,3}\d{1,4}(?:[.,]\d{1,2})?)?\s{0,3}(hours|hour|hrs|hr|h|ore|oră|ora|minutes|minute|minut|mins|min|seconds|second|secunde|secs|sec)(?!\p{L})/giu;
 function findTimers(t) {
+  if (t.length > LIMITS.timerLine) return [];
   const out = [];
   for (const m of t.matchAll(TIMER_RE)) {
     const v = parseFloat(m[1].replace(',', '.')), u = m[2].toLowerCase();
     const sec = HOUR_U.test(u) ? v * 3600 : /^sec|^second/.test(u) ? v : v * 60;
     if (sec >= 5 && sec <= 48 * 3600) out.push({ sec: Math.round(sec), label: m[0].trim() });
+    if (out.length >= 3) break;
   }
-  return out.slice(0, 3);
+  return out;
 }
 const timers = new Map();
 let ticker = null, actx = null;
@@ -429,20 +812,84 @@ function alarm(T) {
   } catch (e) {}
 }
 
-/* ---------- single recipe ---------- */
-async function duplicate(r) {
-  const c = norm({ ...r, id: uid(), title: r.title + ' (copy)', addedAt: Date.now(), lastCooked: '', favorite: false });
-  recipes.push(c);
-  await store(c);
-  S.id = c.id; S.form = { id: c.id }; done[c.id] = { i: new Set(), s: new Set() };
-  render(); scrollTo(0, 0);
-  toast('Copy created, edit away');
+/* ---------- export ---------- */
+const FORMAT = 'recipe-keeper', FORMAT_VERSION = 1;
+const pack = (list, extra) => ({ format: FORMAT, version: FORMAT_VERSION, exportedAt: new Date().toISOString(), ...(extra || {}), recipes: list });
+/* shareCopy leaves out personal fields (notes, rating, favorite, history) and gets a fresh id. */
+async function exportRecipe(r, shareCopy) {
+  const images = [];
+  for (const id of r.images) {
+    try { const p = await getPhoto(id); if (p && p.blob instanceof Blob) images.push(await blobToB64(p.blob)); } catch (e) {}
+  }
+  const out = { ...r, images };
+  if (shareCopy) Object.assign(out, { id: uid(), notes: '', favorite: false, rating: 0, lastCooked: '', addedAt: 0, updatedAt: 0 });
+  return out;
+}
+/* Splits the library into parts small enough to import again, using stored photo sizes. */
+async function planParts() {
+  const sizes = new Map();
+  await tx(['p'], 'readonly', t => {
+    const c = t.objectStore('p').openCursor();
+    c.onsuccess = () => { const cur = c.result; if (!cur) return; sizes.set(cur.key, cur.value && cur.value.blob ? cur.value.blob.size : 0); cur.continue(); };
+  });
+  const parts = []; let cur = [], size = 0;
+  for (const r of [...recipes].sort(byTitle)) {
+    let s = JSON.stringify({ ...r, images: [] }).length + 64;
+    for (const id of r.images) s += Math.ceil((sizes.get(id) || 0) * 4 / 3) + 4;
+    if (cur.length && size + s > LIMITS.part) { parts.push(cur); cur = []; size = 0; }
+    cur.push(r); size += s;
+  }
+  if (cur.length) parts.push(cur);
+  return parts;
+}
+async function exportAll() {
+  if (!recipes.length) { toast('Nothing to export yet'); return; }
+  let parts;
+  try { parts = await planParts(); } catch (e) { toast('Could not read your recipes for the backup'); return; }
+  const n = parts.length, base = 'recipe-keeper-backup-' + today();
+  fileDialog(n === 1 ? 'Backup' : 'Backup in ' + n + ' parts',
+    n === 1 ? 'Save the file somewhere safe, for example your cloud drive.'
+      : 'Your backup is large, so it is split into ' + n + ' files. Save every part and keep them together. To restore, import all parts at once.',
+    parts.map((list, i) => ({
+      label: n === 1 ? 'Prepare backup' : 'Prepare part ' + (i + 1) + ' of ' + n,
+      save: n === 1 ? 'Save backup' : 'Save part ' + (i + 1) + ' of ' + n,
+      make: async () => {
+        const out = [];
+        for (const r of list) out.push(await exportRecipe(r, false));
+        return { name: base + (n > 1 ? '-part' + (i + 1) + '-of-' + n : '') + '.json', obj: pack(out, n > 1 ? { part: i + 1, parts: n } : null) };
+      }
+    })),
+    () => { pref('rk-last-backup', String(Date.now())); if (!S.id && !S.form) render(); });
+}
+function exportOne(r) {
+  const name = safeName(r.title);
+  fileDialog('Export recipe', 'A full copy is for your own backups. A share copy is for giving to someone else: it leaves out your notes, rating, favorite and cooking history.', [
+    { label: 'Full copy', save: 'Save full copy', make: async () => ({ name: name + '.json', obj: pack([await exportRecipe(r, false)]) }) },
+    { label: 'Share copy', save: 'Save share copy', make: async () => ({ name: name + ' (share).json', obj: pack([await exportRecipe(r, true)]) }) }
+  ]);
 }
 
+/* ---------- single recipe ---------- */
+async function duplicate(r) {
+  const photos = [];
+  for (const id of r.images) {
+    try { const p = await getPhoto(id); if (p && p.blob instanceof Blob) photos.push({ id: pid(), blob: p.blob }); } catch (e) {}
+  }
+  const now = Date.now();
+  const c = norm({ ...r, id: uid(), title: r.title + ' (copy)', addedAt: now, updatedAt: now, lastCooked: '', favorite: false, images: photos.map(p => p.id) }, true);
+  if (!(await putRecipe(c, photos))) return;
+  setInMemory(c);
+  S.id = c.id; done.set(c.id, { i: new Set(), s: new Set() });
+  openForm(c.id);
+  toast('Copy created, edit away');
+}
+const patchAndRender = (r, patch, msg) => patchRecipe(r.id, patch).then(x => { if (x) { render(); if (msg) toast(msg); } });
+
 function viewRecipe() {
-  const r = recipes.find(x => x.id === S.id);
+  const r = byId(S.id);
   if (!r) { S.id = null; return viewList(); }
-  const d = done[r.id] || (done[r.id] = { i: new Set(), s: new Set() });
+  if (!done.has(r.id)) done.set(r.id, { i: new Set(), s: new Set() });
+  const d = done.get(r.id);
   const k = S.scale;
   const stats = [['Servings', r.yield ? scaleLine(r.yield, k) : ''], ['Prep', r.prepTime], ['Cook', r.cookTime], ['Total', r.totalTime]].filter(x => x[1]);
   const ingBlocks = blocks(r.ingredients), ib = blocks(r.instructions);
@@ -450,112 +897,124 @@ function viewRecipe() {
   const total = ib.reduce((a, b) => a + b.items.length, 0);
   let next = 0; while (next < total && d.s.has(next)) next++;
   let ik = 0, sk = 0;
-  const ing = ingBlocks.flatMap(b => [b.h ? h('h3', {}, b.h) : null, ...b.items.map(t => {
+  const ing = ingBlocks.map(b => [b.h ? h('h3', {}, b.h) : null, b.items.map(t => {
     const i = ik++;
     return h('button', { class: 'ing' + (d.i.has(i) ? ' on' : ''), 'aria-pressed': d.i.has(i) ? 'true' : 'false',
       onclick: () => { d.i.has(i) ? d.i.delete(i) : d.i.add(i); render(); } },
       h('i', { 'aria-hidden': 'true' }, d.i.has(i) ? '✓' : ''), h('span', {}, scaleLine(t, k)));
   })]);
-  const steps = ib.flatMap(b => [b.h ? h('h3', {}, b.h) : null, ...b.items.map(t => {
+  const steps = ib.map(b => [b.h ? h('h3', {}, b.h) : null, b.items.map(t => {
     const i = sk++, tms = findTimers(t);
     return h('div', { class: 'step' + (d.s.has(i) ? ' done' : i === next ? ' next' : '') },
       h('button', { class: 'step-main', 'aria-pressed': d.s.has(i) ? 'true' : 'false', onclick: () => { d.s.has(i) ? d.s.delete(i) : d.s.add(i); render(); } },
         h('i', { 'aria-hidden': 'true' }, d.s.has(i) ? '✓' : String(i + 1)), h('span', {}, t)),
-      tms.length ? h('div', { class: 'timers' }, ...tms.map((tm, j) => {
+      tms.length ? h('div', { class: 'timers' }, tms.map((tm, j) => {
         const key = r.id + ':' + i + ':' + j;
         return h('button', { class: 'timer', 'data-t': key, 'data-label': tm.label, onclick: () => toggleTimer(key, tm) }, timerText(key, tm.label));
       })) : null);
   })]);
-  const notes = blocks(r.notes).flatMap(b => [b.h ? h('h3', {}, b.h) : null, ...b.items.map(t => h('p', {}, t))]);
+  const notes = blocks(r.notes).map(b => [b.h ? h('h3', {}, b.h) : null, b.items.map(t => h('p', {}, t))]);
   const isToday = r.lastCooked === today();
   return [
     h('div', { class: 'top no-print' },
-      h('button', { class: 'link', onclick: back }, '← All recipes'),
+      h('button', { class: 'link', onclick: () => goBack() }, '← All recipes'),
       h('div', { class: 'top-r' }, awakeBtn(), h('button', { class: 'star', 'aria-label': r.favorite ? 'Remove from favorites' : 'Add to favorites', 'aria-pressed': r.favorite ? 'true' : 'false',
-        onclick: () => { r.favorite = !r.favorite; store(r); render(); } }, r.favorite ? '★' : '☆'))),
-    r.images.length ? h('div', { class: 'hero' }, ...r.images.map(b => h('img', { src: src(b), alt: '' }))) : null,
+        onclick: () => patchAndRender(r, { favorite: !r.favorite }) }, r.favorite ? '★' : '☆'))),
+    r.images.length ? h('div', { class: 'hero' }, r.images.map(photoImg)) : null,
     h('h1', {}, r.title),
     r.text ? h('p', { class: 'lead' }, r.text) : null,
-    r.categories.length ? h('div', { class: 'tags no-print' }, ...r.categories.map(c => h('button', { class: 'chip', onclick: () => { S.id = null; S.cat = c; releaseAwake(); render(); scrollTo(0, 0); } }, c))) : null,
-    stats.length ? h('div', { class: 'stats' }, ...stats.map(([l, v]) => h('div', {}, h('b', {}, v), h('span', {}, l)))) : null,
+    r.categories.length ? h('div', { class: 'tags no-print' }, r.categories.map(c => h('button', { class: 'chip',
+      onclick: () => goHome(() => { S.cat = c; S.limit = LIMITS.page; render(); scrollTo(0, 0); }) }, c))) : null,
+    stats.length ? h('div', { class: 'stats' }, stats.map(([l, v]) => h('div', {}, h('b', {}, v), h('span', {}, l)))) : null,
     h('div', { class: 'row no-print' },
-      h('div', { class: 'rate', role: 'group', 'aria-label': 'Your rating' }, ...[1, 2, 3, 4, 5].map(n =>
+      h('div', { class: 'rate', role: 'group', 'aria-label': 'Your rating' }, [1, 2, 3, 4, 5].map(n =>
         h('button', { class: 'rstar', 'aria-label': n + (n > 1 ? ' stars' : ' star'), 'aria-pressed': r.rating === n ? 'true' : 'false',
-          onclick: () => { r.rating = r.rating === n ? 0 : n; store(r); render(); } }, r.rating >= n ? '★' : '☆'))),
-      h('button', { class: 'btn ghost sm', onclick: () => { r.lastCooked = isToday ? '' : today(); store(r); render(); if (!isToday) toast('Marked as cooked today'); } },
+          onclick: () => patchAndRender(r, { rating: r.rating === n ? 0 : n }) }, r.rating >= n ? '★' : '☆'))),
+      h('button', { class: 'btn ghost sm', onclick: () => patchAndRender(r, { lastCooked: isToday ? '' : today() }, isToday ? '' : 'Marked as cooked today') },
         isToday ? '✓ Cooked today' : 'I cooked this'),
       r.lastCooked && !isToday ? h('span', { class: 'meta' }, 'Last cooked ' + fmtDate(r.lastCooked)) : null),
     h('div', { class: 'quick no-print' },
       h('button', { class: 'btn ghost sm', onclick: () => share(r, k) }, 'Share'),
       h('button', { class: 'btn ghost sm', onclick: () => window.print() }, 'Print'),
       h('button', { class: 'btn ghost sm', onclick: () => duplicate(r) }, 'Duplicate')),
-    ...(ing.length ? [
+    ing.length ? [
       h('div', { class: 'top sec' }, h('h2', {}, 'Ingredients'),
         h('button', { class: 'btn ghost sm no-print', onclick: async () => toast(await copyText(fmtIngredients(r, k)) ? 'Ingredients copied' : 'Could not copy') }, 'Copy list')),
       canScale ? h('div', { class: 'scale', role: 'group', 'aria-label': 'Scale servings' },
         h('span', { class: 'meta' }, 'Scale'),
-        ...[[0.5, '½×'], [1, '1×'], [2, '2×'], [3, '3×']].map(([v, l]) =>
+        [[0.5, '½×'], [1, '1×'], [2, '2×'], [3, '3×']].map(([v, l]) =>
           h('button', { class: 'chip' + (k === v ? ' on' : ''), 'aria-pressed': k === v ? 'true' : 'false', onclick: () => { S.scale = v; render(); } }, l))) : null,
-      ...ing] : []),
-    ...(steps.length ? [h('h2', {}, 'Instructions'), ...steps,
-      d.s.size || d.i.size ? h('button', { class: 'btn ghost no-print', onclick: () => { d.s.clear(); d.i.clear(); render(); } }, 'Reset checks') : null] : []),
-    ...(notes.length ? [h('h2', {}, 'Notes'), ...notes] : []),
+      ing] : null,
+    steps.length ? [h('h2', {}, 'Instructions'), steps,
+      d.s.size || d.i.size ? h('button', { class: 'btn ghost no-print', onclick: () => { d.s.clear(); d.i.clear(); render(); } }, 'Reset checks') : null] : null,
+    notes.length ? [h('h2', {}, 'Notes'), notes] : null,
     r.nutrition ? h('h2', {}, 'Nutrition') : null,
     r.nutrition ? h('p', { class: 'pre' }, r.nutrition) : null,
     r.link ? h('h2', {}, 'Source') : null,
     r.link ? h('p', {}, /^https?:\/\//i.test(r.link) ? h('a', { href: r.link, target: '_blank', rel: 'noopener noreferrer' }, r.link) : r.link) : null,
     h('div', { class: 'actions mt no-print' },
-      h('button', { class: 'btn', onclick: () => go(() => { S.form = { id: r.id }; }) }, 'Edit'),
-      h('button', { class: 'btn ghost', onclick: () => {
-        dl((r.title.replace(/[\\/:*?"<>|]+/g, '').trim() || 'recipe') + '.json', pack([r]));
-      } }, 'Export'))
+      h('button', { class: 'btn', onclick: () => openForm(r.id) }, 'Edit'),
+      h('button', { class: 'btn ghost', onclick: () => exportOne(r) }, 'Export'))
   ];
 }
 
 /* ---------- add / edit ---------- */
 function viewForm() {
-  const r = S.form.id ? recipes.find(x => x.id === S.form.id) : null;
-  const imgs = [...(r ? r.images : [])], v = {};
+  const r = S.form.id ? byId(S.form.id) : null;
+  if (S.form.id && !r) { S.form = null; formDirty = () => false; return S.id ? viewRecipe() : viewList(); }
+  const imgs = (r ? r.images : []).map(id => ({ id })), v = {};
   const fld = (k, label, rows, hint, ph) => {
     const val = r ? (Array.isArray(r[k]) ? r[k].join(', ') : r[k]) : '';
     v[k] = rows ? h('textarea', { id: 'f-' + k, rows, placeholder: ph || '' }, val) : h('input', { id: 'f-' + k, placeholder: ph || '', value: val });
     return h('div', {}, h('label', { for: 'f-' + k }, label), v[k], hint ? h('p', { class: 'hint' }, hint) : null);
   };
   const box = h('div', { class: 'thumbs' });
-  const drawImgs = () => box.replaceChildren(...imgs.map((b, i) => h('div', { class: 'th' },
-    h('img', { src: src(b), alt: '' }),
-    h('button', { class: 'x', 'aria-label': 'Remove photo', onclick: () => { imgs.splice(i, 1); drawImgs(); } }, '×'))));
+  const drawImgs = () => setKids(box, imgs.map((p, i) => h('div', { class: 'th' },
+    p.id ? photoImg(p.id) : h('img', { src: p.url, alt: '' }),
+    h('button', { class: 'x', 'aria-label': 'Remove photo', onclick: () => {
+      const [x] = imgs.splice(i, 1); if (x && x.url) URL.revokeObjectURL(x.url); drawImgs();
+    } }, '×'))));
   drawImgs();
   const pick = h('input', { type: 'file', accept: 'image/*', multiple: true, hidden: true, onchange: async e => {
-    const files = [...e.target.files]; e.target.value = '';
+    const files = Array.from(e.target.files); e.target.value = '';
     for (const f of files) {
       if (imgs.length >= LIMITS.images) { toast('Max ' + LIMITS.images + ' photos per recipe'); break; }
       if (f.size > LIMITS.file) { toast('That photo is too large'); continue; }
-      try { imgs.push(await shrink(f)); } catch (_) { toast('Could not read that photo'); }
+      try { const blob = await toPhoto(f); imgs.push({ blob, url: URL.createObjectURL(blob) }); } catch (_) { toast('Could not read that photo'); }
     }
     drawImgs();
   } });
-  const onSave = async () => {
+  const snapshot = () => JSON.stringify([Object.keys(v).map(k => v[k].value), imgs.map(p => p.id || p.url)]);
+  let saving = false;
+  const onSave = async e => {
+    if (saving) return;
     const title = v.title.value.trim();
     if (!title) { toast('Add a title first'); v.title.focus(); return; }
+    saving = true; e.target.disabled = true;
     const c = k => v[k].value.split('\n').map(x => x.trim()).filter(Boolean).join('\n');
-    const rec = norm({ ...(r || {}), id: r ? r.id : uid(), addedAt: r ? r.addedAt : Date.now(), title, text: v.text.value.trim(), images: imgs,
+    const photos = imgs.filter(p => !p.id).map(p => ({ id: pid(), blob: p.blob }));
+    let pi = 0;
+    const ids = imgs.map(p => p.id || photos[pi++].id);
+    const drop = r ? r.images.filter(id => !ids.includes(id)) : [];
+    const now = Date.now();
+    const rec = norm({ ...(r || {}), id: r ? r.id : uid(), addedAt: r ? r.addedAt : now, updatedAt: now, title, text: v.text.value.trim(), images: ids,
       categories: v.categories.value.split(',').map(x => x.trim()).filter(Boolean),
       yield: v.yield.value.trim(), prepTime: v.prepTime.value.trim(), cookTime: v.cookTime.value.trim(), totalTime: v.totalTime.value.trim(),
-      ingredients: c('ingredients'), instructions: c('instructions'), notes: c('notes'), nutrition: c('nutrition'), link: v.link.value.trim() });
-    const i = recipes.findIndex(x => x.id === rec.id);
-    if (i >= 0) recipes[i] = rec; else recipes.push(rec);
-    S.form = null; openRecipe(rec.id);
-    if (await store(rec)) toast('Recipe saved');
+      ingredients: c('ingredients'), instructions: c('instructions'), notes: c('notes'), nutrition: c('nutrition'), link: v.link.value.trim() }, true);
+    if (!(await putRecipe(rec, photos, drop))) { saving = false; e.target.disabled = false; return; }
+    imgs.forEach(p => { if (p.url) URL.revokeObjectURL(p.url); });
+    setInMemory(rec);
+    formDirty = () => false;
+    if (r) goBack(() => { render(); scrollTo(0, 0); toast('Recipe saved'); }, true);
+    else goBack(() => { openRecipe(rec.id); toast('Recipe saved'); }, true);
   };
   const onDelete = async () => {
-    const gone = r;
-    recipes = recipes.filter(x => x !== gone);
-    await unstore(gone.id);
-    S.form = null; S.id = null; releaseAwake(); render(); scrollTo(0, 0);
-    toast('Recipe deleted', { label: 'Undo', fn: async () => { recipes.push(gone); await store(gone); render(); toast('Recipe restored'); } });
+    if (!(await removeRecipes([r.id]))) return;
+    protect(r.images);
+    formDirty = () => false;
+    goHome(() => { render(); scrollTo(0, 0); toast('Recipe deleted', { label: 'Undo', fn: () => restoreRecipes([r]) }); }, true);
   };
-  return [
+  const out = [
     h('div', { class: 'top' }, h('h1', {}, r ? 'Edit recipe' : 'New recipe'), awakeBtn()),
     fld('title', 'Title', 0, '', 'e.g. Chili con carne'),
     fld('text', 'Description', 2),
@@ -570,15 +1029,16 @@ function viewForm() {
     fld('link', 'Source', 0, '', 'Web address or book name'),
     h('div', { class: 'actions mt' },
       h('button', { class: 'btn', onclick: onSave }, 'Save recipe'),
-      h('button', { class: 'btn ghost', onclick: () => go(() => { S.form = null; }) }, 'Cancel')),
+      h('button', { class: 'btn ghost', onclick: () => goBack() }, 'Cancel')),
     r ? h('div', { class: 'actions' }, h('button', { class: 'btn danger', onclick: onDelete }, 'Delete recipe')) : null
   ];
+  const initial = snapshot();
+  formDirty = () => snapshot() !== initial;
+  return out;
 }
 
-/* ---------- import (Recipe Keeper .json: a full backup or a single exported recipe) ---------- */
+/* ---------- import (Recipe Keeper .json: a full backup, a backup part, or an exported recipe) ---------- */
 class ImportError extends Error {}
-const FORMAT = 'recipe-keeper', FORMAT_VERSION = 1;
-const pack = list => ({ format: FORMAT, version: FORMAT_VERSION, exportedAt: new Date().toISOString(), recipes: list });
 /* Returns { list, tagged }. Tagged = carries the Recipe Keeper format stamp. */
 async function readFile(f) {
   if (f.size > LIMITS.file) throw new ImportError('too large');
@@ -586,89 +1046,139 @@ async function readFile(f) {
   let j;
   try { j = JSON.parse(await f.text()); } catch (e) { throw new ImportError('not valid JSON'); }
   let list, tagged = false;
-  if (j && typeof j === 'object' && !Array.isArray(j) && 'format' in j) {
+  if (j && typeof j === 'object' && !Array.isArray(j) && Object.prototype.hasOwnProperty.call(j, 'format')) {
     if (j.format !== FORMAT || !Number.isInteger(j.version) || j.version < 1) throw new ImportError('not a Recipe Keeper file');
     if (j.version > FORMAT_VERSION) throw new ImportError('made by a newer version of Recipe Keeper');
     if (!Array.isArray(j.recipes)) throw new ImportError('damaged Recipe Keeper file');
     list = j.recipes; tagged = true;
-  } else list = Array.isArray(j) ? j : [j];
-  if (list.length > LIMITS.recipes) throw new ImportError('too many recipes');
-  list = list.filter(x => x && typeof x === 'object' && !Array.isArray(x) && typeof x.title === 'string' && x.title.trim());
-  return { list, tagged };
-}
-/* Imported photos go through the same canvas re-encode as camera photos, which strips metadata. */
-async function cleanImages(list) {
-  const out = []; let lost = 0;
-  for (const b of list) {
-    try { out.push(await shrink(b64ToBlob(b))); } catch (e) { lost++; }
+  } else {
+    if (f.size > LIMITS.untagged) throw new ImportError('too large');
+    list = Array.isArray(j) ? j : [j];
   }
-  return { images: out, lost };
+  if (list.length > LIMITS.recipes) throw new ImportError('too many recipes');
+  return { list: list.filter(x => x && typeof x === 'object' && !Array.isArray(x) && typeof x.title === 'string' && x.title.trim()), tagged };
 }
 let importing = false;
 async function importFiles(files) {
   if (importing || !files.length) return;
+  if (files.length > LIMITS.files) { toast('Import up to ' + LIMITS.files + ' files at a time'); return; }
   importing = true;
-  try {
-    const raw = [], untagged = [], failed = [];
-    for (const f of files) {
+  try { await doImport(files); }
+  catch (e) { console.error(e); toast('Import stopped because of an unexpected error.'); render(); }
+  finally { importing = false; }
+}
+/* Files are read and imported one at a time, so memory use stays at about one file. */
+async function doImport(files) {
+  const failed = [], added = [], replaced = [], seen = new Set();
+  let untaggedChoice = null, mode = null, bad = 0, skipped = 0, lost = 0, imgCount = 0, bytes = 0, full = false;
+  for (let fi = 0; fi < files.length && !full; fi++) {
+    const f = files[fi];
+    if (files.length > 1) toast('Reading file ' + (fi + 1) + ' of ' + files.length);
+    let list, tagged;
+    try { ({ list, tagged } = await readFile(f)); }
+    catch (e) { failed.push(f.name + ' (' + (e instanceof ImportError ? e.message : 'unreadable') + ')'); continue; }
+    if (!list.length) { failed.push(f.name + ' (no recipes)'); continue; }
+    if (!tagged) {
+      if (!untaggedChoice) {
+        untaggedChoice = await choose('Unrecognized file',
+          f.name + ' was not made by this version of Recipe Keeper (for example an old backup). Only import if you trust where it came from.' +
+          (files.length > 1 ? ' Your choice applies to every such file in this import.' : ''),
+          [['no', 'Skip it', 'btn'], ['yes', 'Import anyway'], ['cancel', 'Cancel import']]);
+        if (!untaggedChoice || untaggedChoice === 'cancel') { untaggedChoice = 'cancel'; break; }
+      }
+      if (untaggedChoice !== 'yes') { failed.push(f.name + ' (skipped, not a Recipe Keeper file)'); continue; }
+    }
+    // Check every recipe on its own: one bad record never stops the rest.
+    const items = [];
+    for (const x of list) {
       try {
-        const { list, tagged } = await readFile(f);
-        if (!list.length) failed.push(f.name + ' (no recipes)');
-        else if (tagged) raw.push(...list);
-        else untagged.push({ name: f.name, list });
-      } catch (e) { failed.push(f.name + ' (' + (e instanceof ImportError ? e.message : 'unreadable') + ')'); }
+        const rec = norm(x, false), imgs = rawImages(x);
+        if (seen.has(rec.id)) rec.id = uid();
+        seen.add(rec.id);
+        items.push({ rec, imgs });
+      } catch (e) { bad++; }
     }
-    if (untagged.length) {
-      const names = untagged.map(u => u.name).join(', ');
-      const ok = await choose(untagged.length === 1 ? 'Unrecognized file' : 'Unrecognized files',
-        names + (untagged.length === 1 ? ' was' : ' were') + ' not made by this version of Recipe Keeper (for example an old backup). Only import if you trust where it came from.',
-        [['yes', 'Import anyway', 'btn'], ['no', 'Skip ' + (untagged.length === 1 ? 'it' : 'them')], ['cancel', 'Cancel import']]);
-      if (!ok || ok === 'cancel') return;
-      if (ok === 'yes') for (const u of untagged) raw.push(...u.list);
-      else for (const u of untagged) failed.push(u.name + ' (skipped, not a Recipe Keeper file)');
+    list = null;
+    if (!mode) {
+      const clash = items.filter(it => byId(it.rec.id)).length;
+      if (clash) {
+        mode = await choose(clash === 1 ? '1 recipe already exists' : clash + ' recipes already exist',
+          'Some recipes in this import are already on this device. What should happen to them?' +
+          (files.length > 1 ? ' Your choice applies to the whole import.' : ''),
+          [['skip', 'Keep mine, skip these', 'btn'], ['newer', 'Keep whichever was edited last'], ['replace', 'Replace mine with the imported ones'], ['both', 'Keep both'], ['cancel', 'Cancel import']]);
+        if (!mode || mode === 'cancel') { mode = 'cancel'; break; }
+      }
     }
-    if (!raw.length) { toast('Nothing imported. ' + failed.join(', ')); return; }
-    const recs = raw.map(norm);
-    const clash = recs.filter(x => recipes.some(y => y.id === x.id)).length;
-    let mode = 'replace';
-    if (clash) {
-      mode = await choose(clash === 1 ? '1 recipe already exists' : clash + ' recipes already exist',
-        'Some recipes in this import have the same ID as recipes you already have. What should happen to them?',
-        [['replace', 'Replace mine with the imported ones', 'btn'], ['both', 'Keep both'], ['skip', 'Skip them, keep mine'], ['cancel', 'Cancel import']]);
-      if (!mode || mode === 'cancel') return;
+    for (let k = 0; k < items.length; k++) {
+      const { rec, imgs } = items[k];
+      if (k % 10 === 0) toast('Importing ' + (k + 1) + ' of ' + items.length + (files.length > 1 ? ' (file ' + (fi + 1) + ' of ' + files.length + ')' : ''));
+      const old = byId(rec.id);
+      if (old) {
+        if (mode === 'skip' || (mode === 'newer' && rec.updatedAt <= old.updatedAt)) { skipped++; continue; }
+        if (mode === 'both') rec.id = uid();
+      }
+      const prev = old && old.id === rec.id ? old : null;
+      if (!rec.addedAt) rec.addedAt = (prev && prev.addedAt) || Date.now();
+      const photos = [];
+      for (const b of imgs) {
+        if (imgCount >= LIMITS.importImages || bytes >= LIMITS.importBytes) { lost++; continue; }
+        try { const blob = await toPhoto(b64ToBytes(b)); bytes += blob.size; imgCount++; photos.push({ id: pid(), blob }); }
+        catch (e) { lost++; }
+      }
+      rec.images = photos.map(p => p.id);
+      if (!(await putRecipe(rec, photos))) { failed.push('stopped early, storage is full'); full = true; break; }
+      if (prev) { replaced.push(prev); protect(prev.images); } else added.push(rec);
+      setInMemory(rec);
     }
-    toast('Importing ' + recs.length + (recs.length === 1 ? ' recipe' : ' recipes'));
-    let n = 0, skipped = 0, lost = 0;
-    for (const rec of recs) {
-      const i = recipes.findIndex(y => y.id === rec.id);
-      if (i >= 0 && mode === 'skip') { skipped++; continue; }
-      if (i >= 0 && mode === 'both') rec.id = uid();
-      if (i >= 0 && mode === 'replace' && !rec.addedAt) rec.addedAt = recipes[i].addedAt;
-      if (!rec.addedAt) rec.addedAt = Date.now();
-      const img = await cleanImages(rec.images);
-      rec.images = img.images; lost += img.lost;
-      const j = recipes.findIndex(y => y.id === rec.id);
-      if (j >= 0) recipes[j] = rec; else recipes.push(rec);
-      if (await store(rec)) n++;
-    }
-    render();
-    const msg = [n ? 'Imported ' + n + (n === 1 ? ' recipe' : ' recipes') : 'Nothing imported',
-      skipped ? skipped + ' skipped' : '', lost ? lost + (lost === 1 ? ' photo' : ' photos') + ' could not be read' : '',
-      failed.length ? 'Failed: ' + failed.join(', ') : ''].filter(Boolean).join('. ');
-    toast(msg);
-  } finally { importing = false; }
+  }
+  if (bad) failed.push(plural(bad, 'damaged recipe', 'damaged recipes') + ' skipped');
+  render();
+  const n = added.length + replaced.length;
+  if (!n && (untaggedChoice === 'cancel' || mode === 'cancel')) { toast('Import cancelled'); return; }
+  const msg = [n ? 'Imported ' + plural(n, 'recipe', 'recipes') : 'Nothing imported',
+    skipped ? skipped + ' skipped' : '', lost ? plural(lost, 'photo', 'photos') + ' could not be read' : '',
+    failed.length ? 'Not imported: ' + failed.join(', ') : ''].filter(Boolean).join('. ');
+  toast(msg, n ? { label: 'Undo', fn: () => undoImport(added, replaced) } : null);
+}
+async function undoImport(added, replaced) {
+  if (added.length && !(await removeRecipes(added.map(r => r.id)))) return;
+  if (replaced.length && !(await putRecipes(replaced))) return;
+  replaced.forEach(setInMemory);
+  sweep(); render();
+  toast('Import undone');
 }
 
 /* ---------- start ---------- */
-applyTheme(pref('rk-theme') || 'auto');
+applyTheme(curTheme());
 (async () => {
+  if (FRAMED) { render(); return; }
   try {
     idb = await openDb();
-    recipes = (await tx('readonly', s => s.getAll())).map(norm);
-    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
-  } catch (e) { toast('Browser storage is blocked, recipes will not be saved'); }
+    recipes = await loadAll();
+  } catch (e) {
+    console.error(e);
+    S.fatal = 'This browser blocked access to the app\'s storage, or there is not enough memory or space right now.';
+    render();
+    return;
+  }
   render();
+  try {
+    if (navigator.storage && navigator.storage.persisted) {
+      let p = await navigator.storage.persisted();
+      if (!p && navigator.storage.persist) p = await navigator.storage.persist();
+      S.persisted = !!p;
+      if (!S.id && !S.form) render();
+    }
+  } catch (e) {}
+  await cleanOldPhotos();
+  sweep();
+  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
+    let swUrl = 'sw.js';
+    try {
+      if (window.trustedTypes && trustedTypes.createPolicy) {
+        swUrl = trustedTypes.createPolicy('rk', { createScriptURL: u => { if (u !== 'sw.js') throw new TypeError('blocked'); return u; } }).createScriptURL('sw.js');
+      }
+    } catch (e) {}
+    navigator.serviceWorker.register(swUrl).catch(() => {});
+  }
 })();
-if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
-  navigator.serviceWorker.register('sw.js').catch(() => {});
-}

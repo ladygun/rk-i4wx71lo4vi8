@@ -70,7 +70,8 @@ label{display:block;font-weight:650;margin:18px 0 6px}
 .top-r{display:flex;align-items:center;gap:4px}
 .awake{font-size:14px;min-height:36px;padding:5px 12px}
 .star{font-size:28px;background:none;border:0;color:var(--accent);min-width:44px;min-height:44px}
-.tools{display:flex;gap:8px;align-items:center;margin:0 0 12px}
+.tools{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:0 0 12px}
+.tools .select{flex:1 1 150px}
 
 /* ---------- chips ---------- */
 .chips,.tags{display:flex;gap:8px;overflow-x:auto;margin:0 -16px 16px;padding:2px 16px;scrollbar-width:none}
@@ -81,12 +82,23 @@ label{display:block;font-weight:650;margin:18px 0 6px}
 
 /* ---------- grid ---------- */
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(155px,1fr));gap:14px}
-.tile{display:flex;flex-direction:column;justify-content:flex-start;align-items:stretch;text-align:left;font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:20px;padding:0;overflow:hidden;box-shadow:var(--shadow);cursor:pointer}
+.tile{position:relative;display:flex;flex-direction:column;justify-content:flex-start;align-items:stretch;text-align:left;font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:20px;padding:0;overflow:hidden;box-shadow:var(--shadow);cursor:pointer}
 .tile img,.tile .ph{display:block;width:100%;aspect-ratio:1;object-fit:cover}
 .tile .ph,.ph{display:grid;place-items:center;background:var(--accent-soft);color:var(--accent);font:700 52px/1 var(--serif)}
 .tile b{display:block;padding:10px 12px 2px;font:700 17px/1.25 var(--serif)}
 .tile small{display:block;padding:0 12px 12px;color:var(--mute);font-size:14px}
 .tile b:last-child{padding-bottom:12px}
+.tile.sel{outline:3px solid var(--accent);outline-offset:-3px}
+.tile.sel::after{content:'✓';position:absolute;top:8px;right:8px;width:30px;height:30px;border-radius:50%;background:var(--accent);color:var(--onaccent);display:grid;place-items:center;font-weight:800}
+.more{width:100%;margin-top:14px}
+.banner{display:flex;align-items:center;justify-content:space-between;gap:12px;background:var(--hi);border-radius:16px;padding:12px 14px;margin:4px 0 12px;font-size:15px}
+.info{margin-top:-2px}
+.selbar{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(12px + env(safe-area-inset-bottom,0px));width:min(728px,calc(100% - 32px));display:flex;align-items:center;gap:8px;background:var(--ink);color:var(--bg);border-radius:18px;padding:10px 12px;z-index:5;box-shadow:0 10px 30px rgba(0,0,0,.25)}
+.selbar span{flex:1;font-weight:650}
+.selbar .btn.ghost{background:transparent;color:var(--bg);border-color:rgba(255,255,255,.35)}
+.btn.danger-fill{background:var(--danger);color:#fff}
+.btn[disabled]{opacity:.5}
+.dl-row .btn{display:block;width:100%;text-align:center;text-decoration:none}
 
 /* ---------- recipe ---------- */
 .hero{display:flex;gap:8px;overflow-x:auto;scroll-snap-type:x mandatory;margin:0 -16px 16px;padding:0 16px}
