@@ -441,10 +441,11 @@ function blocks(s) {
   return out;
 }
 const safeName = t => (t.replace(/[\\/:*?"<>|\p{Cc}\p{Cf}]+/gu, '').replace(/\s+/g, ' ').trim().slice(0, 80) || 'recipe');
-async function copyText(t) {
+/* host: where the fallback textarea goes. Inside an open modal dialog, pass the dialog (the rest of the page is inert). */
+async function copyText(t, host) {
   try { await navigator.clipboard.writeText(t); return true; } catch (e) {}
   const ta = h('textarea', { class: 'offscreen' }, t);
-  document.body.append(ta); ta.focus(); ta.select(); ta.setSelectionRange(0, t.length);
+  (host || document.body).append(ta); ta.focus(); ta.select(); ta.setSelectionRange(0, t.length);
   let ok = false;
   try { ok = document.execCommand('copy'); } catch (e) {}
   ta.remove();
@@ -521,16 +522,24 @@ function closeMenu(focusBtn) {
 function drawMenu() {
   const ready = !!idb && !S.fatal && !FRAMED, bk = backupInfo(), t = curTheme();
   const item = (label, fn) => h('button', { class: 'menu-item', type: 'button', onclick: () => { closeMenu(); fn(); } }, label);
+  // Order: AI prompt, app version, backup info, export, theme.
   setKids(menuEl, [
     ready ? [
-      h('p', { class: 'menu-h' }, 'Backup and template'),
-      item('Export all (backup)', exportAll),
-      item('Empty recipe template', saveTemplate),
-      h('p', { class: 'menu-note' }, 'To add recipes, tap New recipe and pick .json files: backups, exported recipes or a filled-in template. Recipes live on this device only, so back up now and then. ' + bk.text +
-        (S.persisted === true ? ' Storage: kept permanently on this device.' : S.persisted === false ? ' Storage: the browser may clear it if space runs low.' : ''))
+      h('p', { class: 'menu-h' }, 'AI prompt'),
+      item('AI prompt for a recipe link', promptDialog),
+      h('p', { class: 'menu-note' }, 'Give the prompt to an AI chat with the recipe link, then tap New recipe and paste the answer.')
     ] : null,
     h('p', { class: 'menu-h' }, 'App version'),
     h('div', { class: 'ver' }, verInfo()),
+    h('div', { class: 'menu-sep' }),
+    ready ? [
+      h('p', { class: 'menu-h' }, 'Backup'),
+      h('p', { class: 'menu-note plain' }, 'Recipes live on this device only, so back up now and then. ' + bk.text +
+        (S.persisted === true ? ' Storage: kept permanently on this device.' : S.persisted === false ? ' Storage: the browser may clear it if space runs low.' : '') +
+        ' To restore a backup, tap New recipe, then Import from files.'),
+      item('Export all (backup)', exportAll),
+      h('div', { class: 'menu-sep' })
+    ] : null,
     h('p', { class: 'menu-h' }, 'Theme'),
     h('div', { class: 'seg', role: 'group', 'aria-label': 'Theme' }, THEME_KEYS.map(k =>
       h('button', { class: 'seg-btn' + (t === k ? ' on' : ''), type: 'button', 'aria-pressed': t === k ? 'true' : 'false',
@@ -715,7 +724,7 @@ function viewList() {
   return [
     h('div', { class: 'top' },
       h('div', {}, h('h1', {}, 'Recipes'), h('p', { class: 'meta' }, plural(recipes.length, 'recipe', 'recipes') + ' saved')),
-      sel ? null : h('button', { class: 'btn', onclick: () => importInput.click() }, '+ New recipe')),
+      sel ? null : h('button', { class: 'btn', onclick: pasteDialog }, '+ New recipe')),
     remind && !sel ? h('div', { class: 'banner' },
       h('span', {}, bk.days === Infinity ? 'You have no backup yet. Recipes live only on this device.' : 'Your last backup was ' + bk.days + ' days ago.'),
       h('button', { class: 'btn sm', onclick: exportAll }, 'Back up')) : null,
@@ -757,7 +766,7 @@ function drawGrid(el, moreEl) {
           onclick: () => patchAndRender(r, { favorite: !r.favorite }, r.favorite ? 'Removed from favorites' : 'Added to favorites') },
           h('span', { 'aria-hidden': 'true' }, r.favorite ? '★' : '☆')));
       })
-    : [h('p', { class: 'empty' }, recipes.length ? 'No recipe matches.' : 'Your recipe box is empty. Tap New recipe to import a recipe file (.json).')]);
+    : [h('p', { class: 'empty' }, recipes.length ? 'No recipe matches.' : 'Your recipe box is empty. Tap New recipe and paste a recipe in JSON. The menu has an AI prompt that turns a recipe link into that JSON.')]);
   setKids(moreEl, rs.length > shown.length
     ? [h('button', { class: 'btn ghost more', onclick: () => { S.limit += LIMITS.page; try { drawGrid(el, moreEl); } catch (e) { console.error(e); setKids($('#app'), viewCrash()); } } }, 'Show more (' + (rs.length - shown.length) + ' left)')]
     : []);
@@ -1050,16 +1059,94 @@ async function exportAll() {
     })),
     () => { pref('rk-last-backup', String(Date.now())); if (!S.id && !S.form) render(); });
 }
-/* An empty, hand-editable recipe file. "images" takes https image addresses. */
-function saveTemplate() {
+/* A prompt to give an AI chat together with a recipe link. The AI answers with JSON that New recipe accepts as pasted text. */
+function aiPrompt() {
   const blank = { title: '', text: '', categories: [], yield: '', prepTime: '', cookTime: '', totalTime: '',
     ingredients: '', instructions: '', notes: '', nutrition: '', link: '', favorite: false, lastCooked: '', images: [] };
-  fileDialog('Empty recipe template',
-    'Fill in the fields in a text editor, save the file, then tap New recipe to import it. A title is required. ' +
-    'Put one ingredient or step per line, separated by \\n, and start a line with # for a section heading. ' +
-    'For pictures, add image web addresses (https://...) to "images". To add several recipes in one file, copy the block inside "recipes".',
-    [{ label: 'Prepare template', save: 'Save template', pretty: true,
-      make: async () => ({ name: 'recipe-template.json', obj: { format: FORMAT, version: FORMAT_VERSION, recipes: [blank] } }) }]);
+  return [
+    'Convert the recipe I link at the bottom to the JSON for Recipe Keeper. Don\'t invent anything: use the information exactly as it is provided in the link, in the language of the recipe. If the recipe does not give something, leave that field empty.',
+    '',
+    'Rules:',
+    '- Reply with only the JSON, no other text, so it can be pasted straight into the app.',
+    '- "title" is required.',
+    '- "text": the short description or introduction of the recipe, if there is one.',
+    '- "yield", "prepTime", "cookTime", "totalTime": as written in the recipe.',
+    '- "ingredients" and "instructions": one ingredient or step per line, separated by \\n. Start a line with "# " for a section heading, for example "# Sauce".',
+    '- "categories": only categories or tags the recipe itself gives.',
+    '- "notes" and "nutrition": only what the recipe itself gives.',
+    '- "link": the recipe link.',
+    '- "images": web addresses of real food photographs of this dish:',
+    '  - Prefer the original recipe\'s photograph from the link. If it has none, use a real photograph of the same dish from a reputable recipe or cooking website.',
+    '  - The image must accurately represent the recipe.',
+    '  - Use direct, publicly accessible image file URLs starting with https://, preferably JPEG or PNG.',
+    '  - No AI-generated images and no Base64-encoded images.',
+    '  - No temporary URLs, expiring tokens or addresses that need a login.',
+    '  - No links to web pages instead of actual image files.',
+    '- Keep "format", "version", "favorite" and "lastCooked" as they are.',
+    '- Keep the JSON as compact as possible.',
+    '',
+    JSON.stringify({ format: FORMAT, version: FORMAT_VERSION, recipes: [blank] }, null, 2),
+    '',
+    'Recipe link: '
+  ].join('\n');
+}
+/* Shows the AI prompt with a copy button (menu item). */
+function promptDialog() {
+  const text = aiPrompt();
+  const ta = h('textarea', { class: 'code', rows: 12, readonly: true, 'aria-label': 'AI prompt', spellcheck: 'false' }, text);
+  const d = h('dialog', { class: 'dlg' });
+  const copy = h('button', { class: 'btn', onclick: async () => {
+    if (await copyText(text, d)) copy.textContent = '✓ Copied';
+    else { ta.focus(); ta.select(); copy.textContent = 'Could not copy. The text is selected, copy it by hand.'; }
+  } }, 'Copy prompt');
+  addKids(d, [h('h2', {}, 'AI prompt for a recipe link'),
+    h('p', {}, 'Copy this prompt, paste it in an AI chat and add the recipe link at the end. Then copy the AI\'s answer, tap New recipe and paste it.'),
+    ta, h('div', { class: 'dlg-actions' }, copy, h('button', { class: 'btn ghost', onclick: () => d.close() }, 'Close'))]);
+  d.addEventListener('close', () => d.remove());
+  document.body.append(d); d.showModal(); copy.focus();
+}
+/* AI chats often wrap JSON in ``` fences or add a sentence around it: keep only the JSON part. */
+function cleanPaste(s) {
+  let t = s.trim();
+  const fence = t.match(/```[a-zA-Z]*\s*\n?([\s\S]*?)```/);
+  if (fence) t = fence[1].trim();
+  if (!/^[[{]/.test(t)) {
+    const a = t.search(/[[{]/), b = Math.max(t.lastIndexOf('}'), t.lastIndexOf(']'));
+    if (a >= 0 && b > a) t = t.slice(a, b + 1);
+  }
+  return t;
+}
+/* New recipe: paste Recipe Keeper JSON (for example the AI's answer). Backup and shared recipe files can still be picked. */
+function pasteDialog() {
+  const ta = h('textarea', { class: 'code', rows: 10, placeholder: 'Paste the recipe JSON here', 'aria-label': 'Recipe JSON',
+    spellcheck: 'false', autocapitalize: 'off', autocomplete: 'off' });
+  const err = h('p', { class: 'err', role: 'alert', hidden: true });
+  const showErr = m => { err.textContent = m; err.hidden = false; ta.focus(); };
+  ta.addEventListener('input', () => { err.hidden = true; });
+  const d = h('dialog', { class: 'dlg' });
+  const add = () => {
+    const t = cleanPaste(ta.value);
+    if (!t) { showErr('Paste the recipe JSON first.'); return; }
+    if (t.length > LIMITS.untagged) { showErr('That is too much text. For backups, use Import from files.'); return; }
+    try { JSON.parse(t); } catch (e) { showErr('This is not valid JSON. Copy the whole answer from the AI and paste it again.'); return; }
+    d.close();
+    const f = new File([t], 'pasted.json', { type: 'application/json' });
+    f.label = 'Pasted text';
+    importFiles([f]);
+  };
+  const copy = h('button', { class: 'btn ghost', onclick: async () => {
+    copy.textContent = (await copyText(aiPrompt(), d)) ? '✓ AI prompt copied' : 'Could not copy. Open the prompt from the menu.';
+  } }, 'Copy AI prompt');
+  addKids(d, [h('h2', {}, 'New recipe'),
+    h('p', {}, 'Copy the AI prompt and give it to an AI chat with the recipe link. Then paste the AI\'s answer (the recipe JSON) below.'),
+    h('div', { class: 'dlg-actions dlg-first' }, copy),
+    ta, err,
+    h('div', { class: 'dlg-actions' },
+      h('button', { class: 'btn', onclick: add }, 'Add recipe'),
+      h('button', { class: 'btn ghost', onclick: () => { d.close(); importInput.click(); } }, 'Import from files'),
+      h('button', { class: 'btn ghost', onclick: () => d.close() }, 'Cancel'))]);
+  d.addEventListener('close', () => d.remove());
+  document.body.append(d); d.showModal(); ta.focus();
 }
 
 /* ---------- single recipe ---------- */
@@ -1079,6 +1166,18 @@ async function duplicate(r) {
 }
 const patchAndRender = (r, patch, msg) => patchRecipe(r.id, patch).then(x => { if (x) { render(); if (msg) toast(msg); } });
 
+/* After a step is ticked, bring the next step up to the upper part of the screen, just below the sticky header,
+   leaving a little of the step above in view. Only ever scrolls down, so unticking or ticking out of order never jumps back. */
+function scrollToNextStep() {
+  const el = document.querySelector('.step.next');
+  if (!el) return;
+  const bar = $('.bar'), top = bar ? bar.getBoundingClientRect().bottom : 0;
+  const dy = el.getBoundingClientRect().top - (top + Math.min(innerHeight * 0.15, 120));
+  if (dy <= 1) return;
+  let smooth = true;
+  try { smooth = !matchMedia('(prefers-reduced-motion: reduce)').matches; } catch (e) {}
+  scrollBy({ top: dy, behavior: smooth ? 'smooth' : 'auto' });
+}
 function viewRecipe() {
   const r = byId(S.id);
   if (!r) { S.id = null; return viewList(); }
@@ -1100,7 +1199,12 @@ function viewRecipe() {
   const steps = ib.map(b => [b.h ? h('h3', {}, b.h) : null, b.items.map(t => {
     const i = sk++, tms = findTimers(t);
     return h('div', { class: 'step' + (d.s.has(i) ? ' done' : i === next ? ' next' : '') },
-      h('button', { class: 'step-main', 'aria-pressed': d.s.has(i) ? 'true' : 'false', onclick: () => { d.s.has(i) ? d.s.delete(i) : d.s.add(i); render(); } },
+      h('button', { class: 'step-main', 'aria-pressed': d.s.has(i) ? 'true' : 'false', onclick: () => {
+        const ticked = !d.s.has(i);
+        ticked ? d.s.add(i) : d.s.delete(i);
+        render();
+        if (ticked) scrollToNextStep();
+      } },
         h('i', { 'aria-hidden': 'true' }, d.s.has(i) ? '✓' : String(i + 1)), h('span', {}, t)),
       tms.length ? h('div', { class: 'timers' }, tms.map((tm, j) => {
         const key = r.id + ':' + i + ':' + j;
@@ -1314,21 +1418,22 @@ async function doImport(files) {
   const failed = [], added = [], replaced = [], seen = new Set();
   let untaggedChoice = null, mode = null, bad = 0, skipped = 0, lost = 0, imgCount = 0, bytes = 0, full = false;
   for (let fi = 0; fi < files.length && !full; fi++) {
-    const f = files[fi];
+    const f = files[fi], name = f.label || f.name;
     if (files.length > 1) toast('Reading file ' + (fi + 1) + ' of ' + files.length);
     let list, tagged;
     try { ({ list, tagged } = await readFile(f)); }
-    catch (e) { failed.push(f.name + ' (' + (e instanceof ImportError ? e.message : 'unreadable') + ')'); continue; }
-    if (!list.length) { failed.push(f.name + ' (no recipes)'); continue; }
+    catch (e) { failed.push(name + ' (' + (e instanceof ImportError ? e.message : 'unreadable') + ')'); continue; }
+    if (!list.length) { failed.push(name + ' (no recipes)'); continue; }
     if (!tagged) {
       if (!untaggedChoice) {
-        untaggedChoice = await choose('Unrecognized file',
-          f.name + ' was not made by this version of Recipe Keeper (for example an old backup). Only import if you trust where it came from.' +
+        untaggedChoice = await choose(f.label ? 'Unrecognized text' : 'Unrecognized file',
+          (f.label ? 'The pasted text is not in the Recipe Keeper format (it has no "format": "recipe-keeper").'
+            : name + ' was not made by this version of Recipe Keeper (for example an old backup).') + ' Only import if you trust where it came from.' +
           (files.length > 1 ? ' Your choice applies to every such file in this import.' : ''),
           [['no', 'Skip it', 'btn'], ['yes', 'Import anyway'], ['cancel', 'Cancel import']]);
         if (!untaggedChoice || untaggedChoice === 'cancel') { untaggedChoice = 'cancel'; break; }
       }
-      if (untaggedChoice !== 'yes') { failed.push(f.name + ' (skipped, not a Recipe Keeper file)'); continue; }
+      if (untaggedChoice !== 'yes') { failed.push(name + ' (skipped, not a Recipe Keeper file)'); continue; }
     }
     // Check every recipe on its own: one bad record never stops the rest.
     const items = [];

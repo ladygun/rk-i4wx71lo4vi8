@@ -48,9 +48,12 @@ html{scroll-padding-top:calc(72px + env(safe-area-inset-top,0px))}
 .menu-btn[aria-expanded="true"]{color:var(--accent);border-color:var(--accent)}
 .menu{position:absolute;right:0;top:calc(100% + 8px);z-index:20;width:min(300px,calc(100vw - 32px));background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:var(--r-lg);padding:6px;box-shadow:0 12px 36px rgba(0,0,0,.18)}
 .menu-h{font:700 12px/1.3 var(--sans);text-transform:uppercase;letter-spacing:.08em;color:var(--mute);margin:10px 10px 4px}
-.menu-item{display:block;width:100%;text-align:left;font:inherit;font-weight:650;color:var(--ink);background:none;border:0;border-radius:var(--r-sm);padding:10px;min-height:44px;cursor:pointer}
-.menu-item:hover{background:var(--accent-soft)}
+/* Menu actions look like buttons (border, accent text), so they never read as static text. */
+.menu-item{display:block;width:calc(100% - 8px);margin:4px;text-align:center;font:inherit;font-size:15px;font-weight:650;color:var(--accent);background:var(--card);border:1.5px solid var(--line);border-radius:var(--r);padding:9px 12px;min-height:44px;cursor:pointer}
+.menu-item:hover{background:var(--accent-soft);border-color:var(--accent)}
 .menu-note{font-size:13px;line-height:1.45;color:var(--mute);margin:4px 10px 8px;padding-bottom:10px;border-bottom:1px solid var(--line)}
+.menu-note.plain{border-bottom:0;padding-bottom:0;margin-bottom:4px}
+.menu-sep{border-top:1px solid var(--line);margin:4px 10px}
 .seg{display:flex;gap:4px;margin:4px 4px 4px;padding:4px;background:var(--bg);border:1px solid var(--line);border-radius:var(--r)}
 .seg-btn{flex:1;font:600 14px/1 var(--sans);color:var(--mute);background:none;border:1px solid transparent;border-radius:var(--r-sm);min-height:40px;cursor:pointer}
 .seg-btn.on{background:var(--card);color:var(--ink);border-color:var(--line);box-shadow:var(--shadow)}
@@ -62,6 +65,8 @@ h2{font:700 23px/1.2 var(--serif);margin:32px 0 10px}
 h3{font:700 13px/1.3 var(--sans);text-transform:uppercase;letter-spacing:.08em;margin:18px 0 6px;color:var(--accent)}
 p{margin:0 0 8px}
 a{color:var(--accent);overflow-wrap:anywhere}
+/* Real links (they open a web page) are underlined; buttons never are. */
+a:not(.btn){text-decoration:underline;text-underline-offset:3px;text-decoration-thickness:1px}
 .lead{font:400 18px/1.5 var(--serif);color:var(--mute)}
 .meta,.hint{color:var(--mute);font-size:14px}
 .empty{color:var(--mute);padding:32px 0;grid-column:1/-1;text-align:center;font-family:var(--serif);font-size:18px}
@@ -90,7 +95,8 @@ label{display:block;font-weight:650;margin:18px 0 6px}
 .actions{display:flex;gap:8px;margin:0 0 8px}
 .actions .btn{flex:1}
 .top{display:flex;align-items:center;justify-content:space-between;gap:12px}
-.link{font:inherit;background:none;border:0;color:var(--accent);font-weight:650;padding:8px 0;min-height:44px}
+.link{font:inherit;font-size:15px;background:var(--card);border:1.5px solid var(--line);border-radius:var(--r);color:var(--accent);font-weight:650;padding:7px 14px;min-height:40px;margin:2px 0;cursor:pointer}
+.link:hover{background:var(--accent-soft);border-color:var(--accent)}
 .top-r{display:flex;align-items:center;gap:4px}
 .awake{font-size:14px;min-height:36px;padding:5px 12px}
 .star{font-size:28px;background:none;border:0;color:var(--accent);min-width:44px;min-height:44px}
@@ -181,11 +187,14 @@ img.broken{background:var(--accent-soft)}
 .dlg::backdrop{background:rgba(20,12,8,.45)}
 .dlg h2{margin:0 0 8px}
 .dlg-actions{display:flex;flex-direction:column;gap:8px;margin-top:16px}
+.dlg-actions.dlg-first{margin:4px 0 12px}
+.dlg textarea.code{font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;padding:10px 12px}
+.dlg .err{color:var(--danger);font-size:14px;margin:8px 0 0}
 #toast{position:fixed;left:16px;right:16px;bottom:calc(24px + env(safe-area-inset-bottom,0px));margin:0 auto;width:fit-content;max-width:560px;display:flex;align-items:center;gap:16px;background:var(--ink);color:var(--bg);padding:12px 16px;border-radius:var(--r);font-size:15px;line-height:1.45;text-align:left;overflow-wrap:anywhere;opacity:0;pointer-events:none;transition:opacity .2s;z-index:10;box-shadow:0 8px 24px rgba(0,0,0,.2)}
 #toast span{flex:1}
 #toast.on{opacity:1}
 #toast.on.has-action{pointer-events:auto}
-.toast-btn{flex:none;font:inherit;font-weight:700;background:none;border:0;color:var(--bg);text-decoration:underline;padding:6px 0;min-height:36px}
+.toast-btn{flex:none;font:inherit;font-weight:700;background:none;border:1.5px solid var(--bg);border-radius:var(--r);color:var(--bg);padding:6px 14px;min-height:36px;cursor:pointer}
 
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important;scroll-behavior:auto!important}}
 

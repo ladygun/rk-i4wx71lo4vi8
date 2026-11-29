@@ -35,8 +35,9 @@ jobs:
         uses: actions/configure-pages@v5
       - name: Stamp app version
         # The app compares this with the published app.js to tell users an update is available.
+        # Format: YYMMDD.HHMM in UTC, for example 261128.1303.
         run: |
-          v="$(date -u +%Y.%m.%d-%H%M)"
+          v="$(date -u +%y%m%d.%H%M)"
           sed -i "s/^const APP_VERSION = 'dev';$/const APP_VERSION = '$v';/" app.js
           grep -q "^const APP_VERSION = '$v';$" app.js
       - name: Upload artifact
