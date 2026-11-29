@@ -522,13 +522,8 @@ function closeMenu(focusBtn) {
 function drawMenu() {
   const ready = !!idb && !S.fatal && !FRAMED, bk = backupInfo(), t = curTheme();
   const item = (label, fn) => h('button', { class: 'menu-item', type: 'button', onclick: () => { closeMenu(); fn(); } }, label);
-  // Order: AI prompt, app version, backup info, export, theme.
+  // Order: app version, backup (export), AI prompt, theme.
   setKids(menuEl, [
-    ready ? [
-      h('p', { class: 'menu-h' }, 'AI prompt'),
-      item('AI prompt for a recipe link', promptDialog),
-      h('p', { class: 'menu-note' }, 'Give the prompt to an AI chat with the recipe link, then tap New recipe and paste the answer.')
-    ] : null,
     h('p', { class: 'menu-h' }, 'App version'),
     h('div', { class: 'ver' }, verInfo()),
     h('div', { class: 'menu-sep' }),
@@ -537,8 +532,11 @@ function drawMenu() {
       h('p', { class: 'menu-note plain' }, 'Recipes live on this device only, so back up now and then. ' + bk.text +
         (S.persisted === true ? ' Storage: kept permanently on this device.' : S.persisted === false ? ' Storage: the browser may clear it if space runs low.' : '') +
         ' To restore a backup, tap New recipe, then Import from files.'),
-      item('Export all (backup)', exportAll),
-      h('div', { class: 'menu-sep' })
+      item('Export', exportAll),
+      h('div', { class: 'menu-sep' }),
+      h('p', { class: 'menu-h' }, 'AI prompt'),
+      item('AI prompt for a recipe link', promptDialog),
+      h('p', { class: 'menu-note' }, 'Give the prompt to an AI chat with the recipe link, then tap New recipe and paste the answer.')
     ] : null,
     h('p', { class: 'menu-h' }, 'Theme'),
     h('div', { class: 'seg', role: 'group', 'aria-label': 'Theme' }, THEME_KEYS.map(k =>
