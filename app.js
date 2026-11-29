@@ -1062,7 +1062,7 @@ function aiPrompt() {
   const blank = { title: '', text: '', categories: [], yield: '', prepTime: '', cookTime: '', totalTime: '',
     ingredients: '', instructions: '', notes: '', nutrition: '', link: '', favorite: false, lastCooked: '', images: [] };
   return [
-    'Convert the recipe I link at the bottom to the JSON for Recipe Keeper. Don\'t invent anything: use the information exactly as it is provided in the link, in the language of the recipe. If the recipe does not give something, leave that field empty.',
+    'Convert the recipe I link at the bottom to the JSON for Recipe Keeper. Don\'t invent anything: use the information exactly as it is provided in the link, in the language of the recipe. If the recipe does not give something, leave that field empty. The only exceptions are units, which you always convert to metric, and the image, see "images" below.',
     '',
     'Rules:',
     '- Reply with only the JSON, no other text, so it can be pasted straight into the app.',
@@ -1070,12 +1070,18 @@ function aiPrompt() {
     '- "text": the short description or introduction of the recipe, if there is one.',
     '- "yield", "prepTime", "cookTime", "totalTime": as written in the recipe.',
     '- "ingredients" and "instructions": one ingredient or step per line, separated by \\n. Start a line with "# " for a section heading, for example "# Sauce".',
+    '- Always use the metric system, in every field (ingredients, instructions, notes, yield, nutrition):',
+    '  - Weights in g or kg, liquids in ml or l, temperatures in °C, lengths and pan sizes in cm.',
+    '  - Convert cups and tablespoons to ml, or to g for dry ingredients when a reliable conversion exists. Teaspoons can stay as they are.',
+    '  - Round to practical kitchen amounts, for example 225 g instead of 226.8 g. Don\'t keep the original units next to the metric ones.',
     '- "categories": only categories or tags the recipe itself gives.',
     '- "notes" and "nutrition": only what the recipe itself gives.',
     '- "link": the recipe link.',
-    '- "images": web addresses of real food photographs of this dish:',
-    '  - Prefer the original recipe\'s photograph from the link. If it has none, use a real photograph of the same dish from a reputable recipe or cooking website.',
+    '- "images": exactly one web address, of a real food photograph of this dish:',
+    '  - Always take it from a reputable stock photo website, for example Shutterstock, Adobe Stock, Getty Images, iStock, Alamy, Unsplash or Pexels. Copyrighted images are fine.',
+    '  - Never use the photograph from the recipe link or from any other recipe or cooking website.',
     '  - The image must accurately represent the recipe.',
+    '  - If you cannot find a suitable stock photograph, leave "images" empty. Never make up an address.',
     '  - Use direct, publicly accessible image file URLs starting with https://, preferably JPEG or PNG.',
     '  - No AI-generated images and no Base64-encoded images.',
     '  - No temporary URLs, expiring tokens or addresses that need a login.',
@@ -1144,7 +1150,8 @@ function pasteDialog() {
       h('button', { class: 'btn ghost', onclick: () => { d.close(); importInput.click(); } }, 'Import from files'),
       h('button', { class: 'btn ghost', onclick: () => d.close() }, 'Cancel'))]);
   d.addEventListener('close', () => d.remove());
-  document.body.append(d); d.showModal(); ta.focus();
+  // No ta.focus() here: on phones it would open the keyboard as soon as the pop-up appears.
+  document.body.append(d); d.showModal();
 }
 
 /* ---------- single recipe ---------- */
